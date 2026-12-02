@@ -1,31 +1,11 @@
 #!/usr/bin/env bash
-# estate - the operator's laptop command (issue #1592, part #1593).
-#   estate init <zone>        once: remember the DNS zone (the only thing stored)
-#   estate <name> status      the box, the control node, the job server: each answers or not
-#   estate version            say whether the public mirror holds a newer copy of this file
-#   estate <name> mount [dir] [--rw]   the seedbox folder as a folder (read-only unless --rw)
-#   estate <name> umount              undo it
-#   estate <name> fetch <container> [dest]   the four folders of a development container, into a dated folder
-#   estate <name> push <container> [src]     a fetched set into that container (the mover asks for a typed yes)
-#   estate <name> build [--go|--follow]      the cold start of a freshly installed box; dry run unless --go
-#
-# The box, the control node and the development server come from your own ~/.ssh/config (entries
-# `Host <name>-box`, `-control` and `-dev`, read with `ssh -G`). sshush writes them from the estate's access
-# file (`access/ssh-config.yml` in the seedbox folder: `sshush --source ~/.ssh/config.yml`); every other name,
-# port and account from the estate's public DNS records, asked of the zone's own name servers. Nothing about an estate is in this file.
-# Secrets come only from the laptop's keyring (Linux secret-tool, macOS security) or an ssh
-# agent, never from argv or a file. Needs ssh (+ssh-keyscan), curl and dig (mount: rclone and FUSE); bash 3.2 is
-# enough, so it runs on a stock macOS.
-# Install or update: curl -fsSL <mirror>/estate -o ~/bin/estate && chmod +x ~/bin/estate
-# err-trap (#1719): an unchecked failed command is reported as a WARN on stderr; it never stops the script.
 _et="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../bootstrap/err-trap.sh"
-# shellcheck source=../bootstrap/err-trap.sh
 [[ -r $_et ]] && . "$_et"; declare -F err_trap_install >/dev/null && err_trap_install; unset _et
 
-ESTATE_REV=2026110909
+ESTATE_REV=2026112901
 set -uo pipefail
-export LC_ALL=C   # the name and address checks use plain ASCII ranges
-for v in ${!RCLONE_*}; do unset "$v"; done   # no inherited rclone log or dump switch can write the settings out
+export LC_ALL=C
+for v in ${!RCLONE_*}; do unset "$v"; done
 
 MIRROR_URL="${ESTATE_MIRROR_URL:-https://raw.githubusercontent.com/thanadiosa/prometheus/main/estate}"
 CFG_DIR="${ESTATE_CONFIG_DIR:-$HOME/.config/estate}"
@@ -38,8 +18,6 @@ usage() {
   exit 2
 }
 
-# The mirror's copy carries a larger ESTATE_REV when it is newer. Said, never acted on.
-# rc 1 = the mirror could not be read.
 mirror_notice() {
   local theirs
   have curl || return 1
@@ -61,7 +39,8 @@ cmd_init() {
   [ -n "$zone" ] || die "init needs the zone, e.g.: estate init <zone>"
   case "$zone" in *[!A-Za-z0-9.-]*|.*|*.|-*|*..*) die "'$zone' does not look like a DNS zone" ;; esac
   case "$zone" in *.*) ;; *) die "'$zone' does not look like a DNS zone (no dot)" ;; esac
-  ( umask 077; mkdir -p "$CFG_DIR" && printf 'zone=%s\n' "$zone" > "$CFG_DIR/config" ) \
+  ( umask 077; mkdir -p "$CFG_DIR" && { { grep -v '^zone=' "$CFG_DIR/config" 2>/dev/null; printf 'zone=%s\n' "$zone"; } > "$CFG_DIR/config.new" \
+      && mv -f "$CFG_DIR/config.new" "$CFG_DIR/config"; } ) \
     || die "could not write $CFG_DIR/config"
   printf 'zone stored in %s/config\n' "$CFG_DIR"
 }
@@ -73,9 +52,6 @@ load_zone() {
   [ -n "$ZONE" ] || die "$CFG_DIR/config holds no zone; run: estate init <zone>"
 }
 
-# dns_ask <type> <name>: the answer lands in DNS_OUT (never a subshell, so the flags stick).
-# rc 0 = a server answered (empty = the record does not exist), rc 1 = nobody answered.
-# The zone's own name servers first; the system resolver only last, and then DNS_UNVERIFIED.
 DNS_OUT=""
 DNS_UNVERIFIED=0
 NS_LIST=""
@@ -86,12 +62,9 @@ dns_ask() {
     NS_LIST="$(dig +short +time=3 +tries=2 NS "$ZONE" 2>/dev/null | sed 's/\.$//' | grep -v '^$' | tr '\n' ' ')"
     [ -n "$NS_LIST" ] || NS_LIST="-"
   fi
-  # Not one packet per server (#1779): a lost UDP answer (live: ~1 in 3 from ns1) must not read as "no answer". Per
-  # server: UDP over IPv4 (3 tries), then IPv6, then TCP; a dig that exits 0 is an answer (an empty one is a real "none").
   for ns in $NS_LIST; do
     [ "$ns" = "-" ] && break
     for opts in "-4 +tries=3" "-6 +tries=1" "-4 +tcp +tries=1"; do
-      # shellcheck disable=SC2086
       DNS_OUT="$(dig +short +time=3 $opts "@${ns}" "$type" "$name" 2>/dev/null)" && return 0
     done
   done
@@ -100,7 +73,6 @@ dns_ask() {
   return 1
 }
 
-# The first IPv4 address of a name, in DNS_A (kept in memory only, never printed).
 DNS_A=""
 dns_a() {
   dns_ask A "$1"
@@ -108,8 +80,6 @@ dns_a() {
   [ -n "$DNS_A" ]
 }
 
-# keyring_get <entry>: the secret on stdout; rc 2 = no keyring tool, 1 = no such entry.
-# The entry name is an attribute, not a secret; the secret itself never touches argv.
 keyring_get() {
   if have secret-tool; then secret-tool lookup service estate account "$1" 2>/dev/null | grep .
   elif have security; then security find-generic-password -s estate -a "$1" -w 2>/dev/null | grep .
@@ -117,24 +87,18 @@ keyring_get() {
   fi
 }
 
-# cfg_word <keyword> [<alias>]: rc 0 when ~/.ssh/config ITSELF has a <keyword> line (with <alias>: one whose
-# patterns include exactly that name; a wildcard or a negated `!name` does not count). Includes are not followed.
 cfg_word() {
   [ -f "${HOME}/.ssh/config" ] || return 1
   awk -v k="$1" -v a="${2:-}" '{ n = split($0, w, /[ \t=]+/); i = (w[1] == "") ? 2 : 1
       if (tolower(w[i]) != k) next
       if (a == "") { f = 1; next }
-      if (index($0, "\"") || $0 ~ /[ \t=]!/) next   # quoted or negated patterns: ssh may not match; never count them
+      if (index($0, "\"") || $0 ~ /[ \t=]!/) next
       for (i = i + 1; i <= n; i++) { p = w[i]; if (p ~ /^#/) break; if (p == a) f = 1 } }
     END { exit f ? 0 : 1 }' "${HOME}/.ssh/config"
 }
 
-g_val() { printf '%s\n' "$1" | sed -n "s/^$2 //p" | sed -n 1p; }   # <ssh -G output> <key>: its first value
+g_val() { printf '%s\n' "$1" | sed -n "s/^$2 //p" | sed -n 1p; }
 
-# ssh_entry <alias>: the laptop's own ~/.ssh/config entry, read by `ssh -G` (no connection, no shell) into
-# SSH_HOST SSH_PORT SSH_USER (SSH_G = the whole answer). rc 1 = no such entry, rc 3 = a host name or port that is
-# not plain, rc 4 = ssh -G failed (a broken ~/.ssh/config), rc 5 = not in ~/.ssh/config itself, which has Includes.
-# Estate names are lower-case only (checked before any verb), so the alias needs no lowering.
 SSH_HOST=""; SSH_PORT=""; SSH_USER=""; SSH_G=""
 ssh_entry() {
   local alias="$1"
@@ -143,15 +107,12 @@ ssh_entry() {
   SSH_HOST="$(g_val "$SSH_G" hostname)"; SSH_PORT="$(g_val "$SSH_G" port)"; SSH_USER="$(g_val "$SSH_G" user)"
   [ -n "$SSH_HOST" ] || return 1
   [ "$(printf '%s' "$SSH_HOST" | tr 'A-Z' 'a-z')" != "$alias" ] || return 1
-  # a `Host *` with a HostName makes every name look defined: a Host line must name the alias itself
   if ! cfg_word host "$alias"; then cfg_word include && return 5; return 1; fi
   case "$SSH_HOST" in -*|.*|*[!A-Za-z0-9.:-]*) return 3 ;; esac
   case "$SSH_PORT" in ''|*[!0-9]*) return 3 ;; esac
   return 0
 }
 
-# ssh_unsafe <ssh -G output>: rc 0 when a setting would make ssh check another key, key file or path than the
-# pinned-key check did; the setting is named in UNSAFE.
 UNSAFE=""
 ssh_unsafe() {
   local kh="${HOME}/.ssh/known_hosts" v
@@ -167,7 +128,6 @@ ssh_unsafe() {
   return 1
 }
 
-# need_ssh_entry <alias> <what>: ssh_entry, or die saying the entry comes from the access file via sshush.
 need_ssh_entry() {
   ssh_entry "$1"
   case $? in
@@ -179,11 +139,7 @@ need_ssh_entry() {
   die "your ~/.ssh/config has no Host $1 entry, so the $2 is not known; nothing was sent. The entry comes from the estate's access file: copy access/ssh-config.yml from the seedbox folder into ~/.ssh/config.yml and run: sshush --source ~/.ssh/config.yml"
 }
 
-# Each probe prints the one status line for its machine.
-# The box and the control node: where the `Host <name>-box` / `Host <name>-control` entry of ~/.ssh/config points
-# (sshush writes both from the access file), never a DNS record. It only reads `ssh -G` and keyscans; a verb that
-# CONNECTS to one of these must first run ssh_unsafe and need_pinned_key and use the forced -o list, as build does.
-probe_entry() {   # <label> <alias>
+probe_entry() {
   local label="$1" alias="$2" keys
   ssh_entry "$alias"
   case $? in
@@ -198,11 +154,7 @@ probe_entry() {   # <label> <alias>
   printf '%s: no answer (%s, ssh port %s)\n' "$label" "$SSH_HOST" "$SSH_PORT"; return 1
 }
 
-# The address comes from unauthenticated DNS, so it is checked BEFORE any secret is read:
-# https only, a plain host name, no userinfo, no odd characters, and the host is either inside the zone OR exactly
-# jenkins.<domain> where <domain> is the estate's own public domain as named by the domain= entry of the SAME record
-# (an estate whose domain lives outside our zone, #1750). Any other host is refused.
-jenkins_url_ok() {   # <url> [<domain>] -> 0 when it may be contacted and may carry a login
+jenkins_url_ok() {
   local url="$1" own="${2:-}" rest host
   case "$url" in https://*) ;; *) return 1 ;; esac
   case "$url" in *[!A-Za-z0-9:/._?#%=\&+~-]*) return 1 ;; esac
@@ -216,23 +168,19 @@ jenkins_url_ok() {   # <url> [<domain>] -> 0 when it may be contacted and may ca
   return 1
 }
 
-# The keyring value must be one line, user:token, no control characters (a newline would
-# add lines to curl's stdin config).
-keyring_value_ok() {   # <value>
+keyring_value_ok() {
   case "$1" in *$'\n'*|*[[:cntrl:]]*) return 1 ;; esac
   case "$1" in ?*:?*) return 0 ;; esac
   return 1
 }
 
-probe_jenkins() {   # <estate> <url> [<domain>]
+probe_jenkins() {
   local name="$1" url="$2" own="${3:-}" code="" secret="" rc=1 raw note=""
   jenkins_url_ok "$url" "$own" || { printf 'job server: unknown - the jenkins= address in the DNS record is not an https address inside the zone or at jenkins.<the estate domain named in that record>, so it was not contacted\n'; return 1; }
   local rest="${url#*://}" jhost; jhost="${rest%%[/?#]*}"; jhost="${jhost%%:*}"
   if [ "$DNS_UNVERIFIED" != 0 ]; then
     note="not signed in: the records came from your resolver and are not trusted with a login"
   else
-    # the login goes only to a host inside our zone: an address outside it (an estate on its own domain, #1750)
-    # is probed without a login, whoever names it
     case "$jhost" in *".${ZONE}") ;; *) note="not signed in: this host is outside our DNS zone" ;; esac
   fi
   if [ -z "$note" ]; then
@@ -243,7 +191,6 @@ probe_jenkins() {   # <estate> <url> [<domain>]
     fi
   fi
   if [ -n "$secret" ]; then
-    # the secret goes through curl's stdin config, never argv
     code="$(printf 'user = "%s"\n' "$(printf '%s' "$secret" | sed 's/[\\"]/\\&/g')" \
             | curl -sS -g --proto =https --proto-redir =https -K - -o /dev/null -w '%{http_code}' --max-time 8 "$url" 2>/dev/null)"
   else
@@ -295,23 +242,13 @@ cmd_status() {
   return "$bad"
 }
 
-# ---- mount / umount (issue #1594) ----
-# The estate's seedbox folder (access folder, backups, step feed) appears as a plain folder on the laptop, through rclone.
-# Where and as whom: the estate's DNS (helper.<name> A, _helper.<name> TXT user= port= dir= crypt=). The login and the folder
-# key: the laptop's keyring only. rclone gets its settings in ITS ENVIRONMENT (RCLONE_CONFIG_*), set inside a subshell that
-# execs rclone: no config file, nothing on any command line (`ps` shows only the fixed words), and the keys exist only as
-# the obscured values rclone itself needs. The seedbox host key must already be pinned in ~/.ssh/known_hosts; it is never
-# accepted blind. Read-only unless --rw.
-SFTP_R="ESTATESFTP"; CRYPT_R="ESTATECRYPT"   # env-safe remote names (estate names carry '-')
+SFTP_R="ESTATESFTP"; CRYPT_R="ESTATECRYPT"
 
 mount_default_dir() { printf '%s/mnt/estate/%s' "$HOME" "$1"; }
 mount_state_file() { printf '%s/mount.%s' "$CFG_DIR" "$1"; }
-# mounted_at <dir>: rc 0 when `mount` lists something there (both Linux and macOS print "src on <dir> ...").
 mounted_at() { mount 2>/dev/null | grep -F " on ${1} " >/dev/null; }
 mount_abs() { case "$1" in /*) printf '%s' "${1%/}" ;; *) printf '%s/%s' "$(pwd)" "${1%/}" ;; esac; }
 
-# rclone_env <rclone args...>: runs rclone with the settings in a subshell's environment (never `env VAR=...`: that is argv).
-# Reads host user port kh algs crypt rdir OB_PASS OB_KEY OB_SALT from cmd_mount.
 rclone_env() {
   (
     export "RCLONE_CONFIG_${SFTP_R}_TYPE=sftp" "RCLONE_CONFIG_${SFTP_R}_HOST=$host" "RCLONE_CONFIG_${SFTP_R}_USER=$user" \
@@ -329,9 +266,151 @@ rclone_env() {
   )
 }
 
+ESTATE_CRYPT_DERIVE_PY='import sys
+import hashlib
+import unicodedata
+est = unicodedata.normalize("NFC", sys.argv[1] if len(sys.argv) > 1 else "")
+if not est or any(c in est for c in "|\r\n"):
+    sys.exit(2)
+try:
+    pw = sys.stdin.buffer.read().decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(4)
+pw = unicodedata.normalize("NFC", pw[:-1] if pw.endswith("\n") else pw)
+if not pw:
+    sys.exit(3)
+for lab in ("password", "password2"):
+    print(hashlib.scrypt(pw.encode(), salt=("prometheus-helper-crypt-v1|%s|%s" % (est, lab)).encode(), n=2**17, r=8, p=1, maxmem=2**28, dklen=32).hex())'
+
+ESTATE_VAULT_READ_PY='import sys, hashlib, hmac, binascii, unicodedata
+try:
+    est = sys.argv[1]
+    raw = sys.stdin.buffer.read().decode("utf-8")
+    pw, _, text = raw.partition("\n")
+    pw = unicodedata.normalize("NFC", pw.lstrip("﻿").strip(" \t\n\r\v\f"))
+    if not pw:
+        sys.exit(3)
+    lines = text.split("\n")
+    head = lines[0].strip().split(";")
+    if head[0] != "$ANSIBLE_VAULT" or head[1] not in ("1.1", "1.2") or head[2] != "AES256":
+        sys.exit(10)
+    salt, mac, ct = binascii.unhexlify("".join(x.strip() for x in lines[1:])).split(b"\n")
+    salt, mac, ct = binascii.unhexlify(salt), binascii.unhexlify(mac), binascii.unhexlify(ct)
+
+    def keys(p):
+        k = hashlib.pbkdf2_hmac("sha256", p.encode(), salt, 10000, 80)
+        return k[:32], k[32:64], k[64:]
+    k1, k2, iv = keys(pw)
+    if not hmac.compare_digest(hmac.new(k2, ct, "sha256").digest(), mac):
+        dk = hashlib.scrypt(pw.encode(), salt=("prometheus-vault-derive-v1|%s|vault" % est).encode(), n=2**17, r=8, p=1, maxmem=2**28, dklen=32).hex()
+        k1, k2, iv = keys(dk)
+        if not hmac.compare_digest(hmac.new(k2, ct, "sha256").digest(), mac):
+            sys.exit(11)
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except Exception:
+        sys.exit(14)
+    d = Cipher(algorithms.AES(k1), modes.CTR(iv)).decryptor()
+    pt = d.update(ct) + d.finalize()
+    n = pt[-1]
+    if not 1 <= n <= 16 or pt[-n:] != bytes([n]) * n:
+        sys.exit(11)
+    val = None
+    for ln in pt[:-n].decode("utf-8").split("\n"):
+        if ln.startswith("vault_helper_password:"):
+            if val is not None:
+                sys.exit(13)
+            val = ln[len("vault_helper_password:"):].strip(" \t\r")
+    if not val:
+        sys.exit(12)
+    if val[0] == "#":
+        sys.exit(12)
+    dq, sq, bs = chr(34), chr(39), chr(92)
+    def tail_ok(t):
+        t = t.strip(" \t")
+        return t == "" or t.startswith("#")
+    if val[0] == dq and bs not in val and dq in val[1:] and tail_ok(val[val.index(dq, 1) + 1:]):
+        val = val[1:val.index(dq, 1)]
+    elif val[0] == sq and sq in val[1:] and sq + sq not in val and tail_ok(val[val.index(sq, 1) + 1:]):
+        val = val[1:val.index(sq, 1)]
+    elif val[0] in "|>&*!%@[{" + dq + sq + chr(96):
+        sys.exit(13)
+    else:
+        val = val.split(" #")[0].rstrip(" \t")
+    if not val:
+        sys.exit(12)
+    sys.stdout.write(val)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(99)'
+
+keyring_pw_ok() { case "$1" in ''|*$'\n'*|*[[:cntrl:]]*) return 1 ;; esac; return 0; }
+
+cfg_get() { sed -n "s/^$1=//p" "$CFG_DIR/config" 2>/dev/null | sed -n 1p; }
+
+VAULT_REPO_DEFAULT="parrhasia/prometheus"
+VAULT_TEXT=""; VAULT_FROM=""
+vault_text() {
+  local name="$1" clone repo path="estates/${1}/${1}.vault.yml" f out rc
+  VAULT_TEXT=""; VAULT_FROM=""
+  clone="${ESTATE_VAULT_CLONE:-$(cfg_get "vault_clone.${name}")}"; [ -n "$clone" ] || clone="$(cfg_get vault_clone)"
+  if [ -n "$clone" ]; then
+    f="${clone%/}/${path}"; VAULT_FROM="the local clone file ${f}"
+    [ -f "$f" ] && [ -r "$f" ] || return 1
+    out="$(head -c 4000000 "$f" 2>/dev/null; printf x)"; VAULT_TEXT="${out%x}"
+    [ -n "$VAULT_TEXT" ] || return 1
+    return 0
+  fi
+  repo="${ESTATE_VAULT_REPO:-$(cfg_get "vault_repo.${name}")}"; [ -n "$repo" ] || repo="$(cfg_get vault_repo)"; [ -n "$repo" ] || repo="$VAULT_REPO_DEFAULT"
+  case "$repo" in */*/*|*[!A-Za-z0-9._/-]*|/*|*/|*..*|'') VAULT_FROM="the setting vault_repo (it must be owner/name)"; return 1 ;; esac
+  case "$repo" in */*) ;; *) VAULT_FROM="the setting vault_repo (it must be owner/name)"; return 1 ;; esac
+  VAULT_FROM="the GitHub repository ${repo} (${path})"
+  have gh || return 1
+  out="$(gh api -H 'Accept: application/vnd.github.raw' "repos/${repo}/contents/${path}" 2>/dev/null && printf x)" || return 1
+  VAULT_TEXT="${out%x}"
+  [ -n "$VAULT_TEXT" ]
+}
+
+vault_login() {
+  local name="$1" pw="$2" crypt="$3" ws=$' \t\n\r\v\f' lead k rc
+  have python3 || die "python3 is not installed (it decrypts the vault and works the folder key out)"
+  pw="${pw#$'\xEF\xBB\xBF'}"; lead="${pw%%[!"$ws"]*}"; pw="${pw#"$lead"}"; lead="${pw##*[!"$ws"]}"; pw="${pw%"$lead"}"
+  [ -n "$pw" ] || die "the keyring entry ${name}-vault is empty"
+  if ! vault_text "$name"; then
+    case "$VAULT_FROM" in
+      "the GitHub"*) have gh || die "the vault cannot be read from ${VAULT_FROM}: gh (GitHub's command line tool) is not installed. Install it and run gh auth login, or set vault_clone=<folder of a local clone> in ${CFG_DIR}/config" ;;
+      "the setting"*) die "the vault cannot be read: ${VAULT_FROM}" ;;
+    esac
+    die "the vault cannot be read from ${VAULT_FROM}: no such file, or this laptop's GitHub login has no access (try: gh auth status). Settings: vault_repo= and vault_clone= in ${CFG_DIR}/config"
+  fi
+  rc=0; lpw="$( cd / && { printf '%s\n' "$pw"; printf '%s' "$VAULT_TEXT"; } | python3 -E -c "$ESTATE_VAULT_READ_PY" "$name" 2>/dev/null )" || rc=$?
+  VAULT_TEXT=""
+  case "$rc" in
+    0) ;;
+    3) pw=""; die "the keyring entry ${name}-vault is empty" ;;
+    10) pw=""; die "the vault cannot be read: what ${VAULT_FROM} gave is not an ansible vault file" ;;
+    11) pw=""; die "the vault password does not open the vault (the keyring entry ${name}-vault); nothing was sent" ;;
+    12) lpw="" ;;
+    13) pw=""; die "vault_helper_password in the vault is not a plain one-line value (block text, escapes, or written twice); not guessing it" ;;
+    14) pw=""; die "the python package cryptography is needed to decrypt the vault (openssl is not used: it would put the key on the command line). Install it: on Debian/Ubuntu sudo apt install python3-cryptography; on macOS pip3 install --user cryptography" ;;
+    *) pw=""; die "the vault could not be decrypted (an internal step failed, code ${rc})" ;;
+  esac
+  [ "$rc" = 12 ] || [ -n "$lpw" ] || { pw=""; die "the vault has no vault_helper_password entry, so there is no seedbox login to use"; }
+  if [ "$crypt" = 1 ]; then
+    rc=0; k="$(printf '%s' "$pw" | python3 -I -c "$ESTATE_CRYPT_DERIVE_PY" "$name" 2>/dev/null)" || rc=$?
+    fpw="${k%%$'\n'*}"; fsalt="${k#*$'\n'}"; fsalt="${fsalt%%$'\n'*}"; k=""
+    if [ "$rc" != 0 ] || ! [[ $fpw =~ ^[0-9a-f]{64}$ && $fsalt =~ ^[0-9a-f]{64}$ && $fpw != "$fsalt" ]]; then
+      pw=""; fpw=""; fsalt=""; die "could not work the folder key out from the vault password (python3 with scrypt is needed)"
+    fi
+  fi
+  pw=""
+  return 0
+}
+
 cmd_mount() {
   local name="$1"; shift
-  local dir="" rw=0 a txt kv user="" port="" rdir="" crypt=0 host spec kh algs="" t login lpw luser key fpw="" fsalt="" rc ml top rec
+  local dir="" rw=0 a txt kv user="" port="" rdir="" crypt=0 host spec kh algs="" t login lpw="" luser key fpw="" fsalt="" rc ml top rec vpw
   for a in "$@"; do
     case "$a" in
       --rw) rw=1 ;;
@@ -355,7 +434,6 @@ cmd_mount() {
   case "$dir" in *[[:cntrl:]]*) die "the folder name has a control character" ;; esac
   if mounted_at "$dir"; then die "something is already mounted at ${dir}: run  estate ${name} umount  first"; fi
 
-  # -- the public records (nothing secret is read before these have been checked) --
   rec="_helper.${name}.${ZONE}"
   dns_ask TXT "$rec"
   txt="$(printf '%s' "$DNS_OUT" | tr -d '"')"
@@ -379,10 +457,8 @@ cmd_mount() {
   if [ "$rw" = 1 ] && [ "$crypt" != 1 ]; then
     die "--rw is refused: the folder is not encrypted (the record ${rec} has no crypt=1), so what you wrote would reach the seedbox readable"
   fi
-  # The account password goes to the host these records name; unsigned DNS may not decide that.
   [ "$DNS_UNVERIFIED" = 0 ] || die "the zone's own name servers did not answer; these records came from your resolver and are not trusted with your seedbox login. Nothing was sent."
 
-  # -- the host key must already be pinned (never accepted blind) --
   kh="${HOME}/.ssh/known_hosts"
   case "$port" in 22) spec="$host" ;; *) spec="[${host}]:${port}" ;; esac
   if ! ssh-keygen -F "$spec" -f "$kh" >/dev/null 2>&1; then
@@ -390,32 +466,56 @@ cmd_mount() {
     printf '  ssh-keyscan -p %s -t ed25519,ecdsa,rsa %s > seedbox.keys; ssh-keygen -lf seedbox.keys; cat seedbox.keys >> %s\n' "$port" "$host" "$kh" >&2
     exit 2
   fi
-  # rclone offers its own key order: ask for exactly the types on record (same rule as the machines).
   while read -r t; do
     case "$t" in ''|*[!A-Za-z0-9@._-]*) continue ;; esac
     [ "$t" = ssh-rsa ] && t="rsa-sha2-512 rsa-sha2-256 ssh-rsa"
     case " $algs " in *" $t "*) ;; *) algs="${algs:+$algs }$t" ;; esac
   done < <(ssh-keygen -F "$spec" -f "$kh" 2>/dev/null | awk '$1 !~ /^[#@]/ {print $2}')
 
-  # -- the keyring: the account login, and (encrypted folder) the folder key --
-  login="$(keyring_get "${name}-helper")"; rc=$?
-  case "$rc" in
-    0) ;;
-    2) die "no keyring tool (secret-tool or macOS security): the seedbox login lives in the keyring entry ${name}-helper" ;;
-    *) die "no keyring entry ${name}-helper (the seedbox login, user:password); see the handbook page for how to store it" ;;
-  esac
-  keyring_value_ok "$login" || die "keyring entry ${name}-helper is not a single user:password line"
-  luser="${login%%:*}"; lpw="${login#*:}"; login=""
-  [ "$luser" = "$user" ] || die "keyring entry ${name}-helper is for the account '${luser}', but the DNS record ${rec} names '${user}'; nothing was sent"
-  if [ "$crypt" = 1 ]; then
-    key="$(keyring_get "${name}-folder-key")"; rc=$?
+  vpw="$(keyring_get "${name}-vault")"; rc=$?
+  if [ "$rc" = 0 ]; then
+    keyring_pw_ok "$vpw" || { vpw=""; die "keyring entry ${name}-vault is not a single-line password"; }
+    vault_login "$name" "$vpw" "$crypt"; vpw=""
+    if [ -z "$lpw" ]; then
+      login="$(keyring_get "${name}-helper")"; rc=$?
+      case "$rc" in
+        0) ;;
+        2) die "no keyring tool (secret-tool or macOS security): the seedbox login lives in the keyring entry ${name}-helper" ;;
+        *) die "the vault holds no seedbox password (this estate signs in to its seedbox with a key only), and there is no keyring entry ${name}-helper (the seedbox login, user:password); store it as the handbook page says. Nothing was sent" ;;
+      esac
+      keyring_value_ok "$login" || { login=""; die "keyring entry ${name}-helper is not a single user:password line"; }
+      luser="${login%%:*}"; lpw="${login#*:}"; login=""
+      [ "$luser" = "$user" ] || { lpw=""; die "keyring entry ${name}-helper is for the account '${luser}', but the DNS record ${rec} names '${user}'; nothing was sent"; }
+      [ -n "$lpw" ] || die "keyring entry ${name}-helper has an empty password; nothing was sent"
+      printf 'note: %s signs in to its seedbox with a key only, so the seedbox login comes from the keyring entry %s-helper and the folder key from %s-vault\n' "$name" "$name" "$name" >&2
+      if keyring_get "${name}-folder-key" >/dev/null 2>&1; then
+        printf 'note: the keyring entry %s-folder-key is no longer read; you can remove it (%s-vault is used)\n' "$name" "$name" >&2
+      fi
+    elif keyring_get "${name}-helper" >/dev/null 2>&1 || keyring_get "${name}-folder-key" >/dev/null 2>&1; then
+      printf 'note: the keyring entries %s-helper and %s-folder-key are no longer read; you can remove them (%s-vault is used)\n' "$name" "$name" "$name" >&2
+    fi
+  else
+    [ "$rc" != 2 ] || die "no keyring tool (secret-tool or macOS security): the vault password lives in the keyring entry ${name}-vault"
+    login="$(keyring_get "${name}-helper")"; rc=$?
     case "$rc" in
       0) ;;
-      2) die "no keyring tool (secret-tool or macOS security): the folder key lives in the keyring entry ${name}-folder-key" ;;
-      *) die "no keyring entry ${name}-folder-key (the folder key, password:salt); see the handbook page for how to store it" ;;
+      2) die "no keyring tool (secret-tool or macOS security): the vault password lives in the keyring entry ${name}-vault" ;;
+      *) die "no keyring entry ${name}-vault (the estate's vault password); see the handbook page for how to store it" ;;
     esac
-    keyring_value_ok "$key" || die "keyring entry ${name}-folder-key is not a single password:salt line"
-    fpw="${key%%:*}"; fsalt="${key#*:}"; key=""
+    keyring_value_ok "$login" || die "keyring entry ${name}-helper is not a single user:password line"
+    luser="${login%%:*}"; lpw="${login#*:}"; login=""
+    [ "$luser" = "$user" ] || die "keyring entry ${name}-helper is for the account '${luser}', but the DNS record ${rec} names '${user}'; nothing was sent"
+    if [ "$crypt" = 1 ]; then
+      key="$(keyring_get "${name}-folder-key")"; rc=$?
+      case "$rc" in
+        0) ;;
+        2) die "no keyring tool (secret-tool or macOS security): the folder key lives in the keyring entry ${name}-folder-key" ;;
+        *) die "no keyring entry ${name}-folder-key (the folder key, password:salt); see the handbook page for how to store the one entry ${name}-vault that replaces it" ;;
+      esac
+      keyring_value_ok "$key" || die "keyring entry ${name}-folder-key is not a single password:salt line"
+      fpw="${key%%:*}"; fsalt="${key#*:}"; key=""
+    fi
+    printf 'note: the old keyring entries %s-helper and %s-folder-key still work for now; one entry %s-vault (the vault password) replaces both, see the handbook page\n' "$name" "$name" "$name" >&2
   fi
 
   mkdir -p "$dir" || die "cannot create ${dir}"
@@ -429,12 +529,9 @@ cmd_mount() {
     [ -n "$OB_KEY" ] && [ -n "$OB_SALT" ] || die "rclone could not prepare the folder key"
   fi
   top="${SFTP_R}:${rdir}"; [ "$crypt" = 0 ] || top="${CRYPT_R}:"
-  # A first listing proves login, host key and key. A folder opened with the wrong key lists as EMPTY (rclone skips what it
-  # cannot decrypt), so an empty answer is never called mounted.
   ml="$(rclone_env lsf --max-depth 1 "$top" 2>/dev/null)" \
     || die "rclone could not list the seedbox folder (login, host key or port refused); nothing was mounted"
-  [ -n "$ml" ] || die "the seedbox folder listed as empty: with an encrypted folder that means the wrong folder key (keyring entry ${name}-folder-key); nothing was mounted"
-  # No --vfs-cache-mode: the default (off) keeps no plain copy on this disk; writes (--rw) are therefore sequential only.
+  [ -n "$ml" ] || die "the seedbox folder listed as empty: with an encrypted folder that means the wrong folder key (the vault password, or the old keyring entry ${name}-folder-key); nothing was mounted"
   if [ "$rw" = 0 ]; then rclone_env mount "$top" "$dir" --daemon --read-only --no-modtime || die "rclone could not mount the folder"
   else rclone_env mount "$top" "$dir" --daemon --no-modtime || die "rclone could not mount the folder"; fi
   OB_PASS=""; OB_KEY=""; OB_SALT=""
@@ -460,22 +557,16 @@ cmd_umount() {
   printf 'unmounted %s\n' "$dir"
 }
 
-# ---- fetch / push / build (issue #1595) ----
-# A laptop has no checkout, so the container mover (bin/dev-container-move.sh, #1140/#1589) is fetched from the public
-# mirror, NEXT TO THIS FILE, and run only when its sha256 equals the value carried here. A changed file (a hijacked
-# mirror, a bad mirror run, a mover newer than this copy) is refused and named; the cure is the install line again.
-# tests/estate_laptop.sh checks this value against the committed mover, so the two cannot drift apart.
-MOVER_SHA256="b23682717fd55122ecc536fdbbd9fb640852af9256ad1174f44d07570e055eaf"
+MOVER_SHA256="4548c22f6cadc25a9d781b1152b74423c1ac4034515e8694c82d2c07811b9f47"
 MOVER_URL="${MIRROR_URL%/*}/dev-container-move.sh"
 
-sha256_of() {   # <file> -> the hex digest on stdout
+sha256_of() {
   if have sha256sum; then sha256sum "$1" | awk '{print $1}'
   elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
   elif have openssl; then openssl dgst -sha256 "$1" | awk '{print $NF}'
   else return 1; fi
 }
 
-# The mover needs bash 4 (mapfile, namerefs); a stock macOS has 3.2 as /bin/bash. BASH4 = the first bash that is new enough.
 BASH4=""
 find_bash4() {
   local b
@@ -486,13 +577,11 @@ find_bash4() {
   return 1
 }
 
-# The host key must ALREADY be pinned under the name we will connect to (never accepted blind).
-need_pinned_key() {   # <host> <port> <what>
+need_pinned_key() {
   local host port="$2" what="$3" kh="${HOME}/.ssh/known_hosts" spec
-  host="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"   # ssh looks names up in lower case
+  host="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
   case "$port" in 22) spec="$host" ;; *) spec="[${host}]:${port}" ;; esac
   ssh-keygen -F "$spec" -f "$kh" >/dev/null 2>&1 && return 0
-  # ssh looks port 22 up under the plain name only, so a key kept as [name]:22 would not be the one it checks
   if [ "$port" = 22 ] && ssh-keygen -F "[${host}]:22" -f "$kh" >/dev/null 2>&1; then
     die "the ${what} host key is in ${kh} as [${host}]:22, but ssh looks port 22 up under the plain name ${host}; add it again under that name. Nothing was sent."
   fi
@@ -501,7 +590,6 @@ need_pinned_key() {   # <host> <port> <what>
   exit 2
 }
 
-# Fetch the mover to a private folder and run it only if its digest matches the pin. MOVER_TMP is removed by the caller.
 MOVER_TMP=""
 MOVER_PATH=""
 get_mover() {
@@ -520,8 +608,6 @@ get_mover() {
   fi
 }
 
-# run_mover <estate> <mover args...>: the dev server is the `Host <name>-dev` entry of ~/.ssh/config. The mover gets the
-# ALIAS (so that entry's User, keys and options apply) and its user, in its environment only (never argv).
 run_mover() {
   local name="$1" rc; shift
   have ssh || die "ssh is not installed"
@@ -540,16 +626,15 @@ run_mover() {
 container_ok() { case "$1" in ''|*[!a-z0-9-]*|-*) return 1 ;; esac; [ "${#1}" -le 41 ]; }
 fetch_root() { printf '%s' "${DEVCOPY_FETCH_DIR:-${HOME}/dev-container-fetch}"; }
 
-cmd_fetch() {   # <estate> <container> [dest]
+cmd_fetch() {
   local name="$1"; shift
   [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die "usage: estate ${name} fetch <container> [dest]"
   container_ok "$1" || die "'$1' is not a container name (lower-case letters, digits, dashes)"
   have ssh-keygen || die "ssh-keygen is not installed (it comes with ssh)"
-  # All four folders, into a dated folder; the mover pauses the container while it is read and drops links that leave the folder.
   if [ "$#" = 2 ]; then run_mover "$name" fetch all "$1" "$2"; else run_mover "$name" fetch all "$1"; fi
 }
 
-cmd_push() {   # <estate> <container> [src] [--dry-run]
+cmd_push() {
   local name="$1"; shift
   local c="" src="" dry="" a latest k
   for a in "$@"; do
@@ -563,7 +648,6 @@ cmd_push() {   # <estate> <container> [src] [--dry-run]
   container_ok "$c" || die "'$c' is not a container name (lower-case letters, digits, dashes)"
   have ssh-keygen || die "ssh-keygen is not installed (it comes with ssh)"
   if [ -z "$src" ]; then
-    # the newest dated folder an earlier fetch made (dated names sort; hidden half-made ones start with a dot)
     latest="$(ls -1 "$(fetch_root)/${c}" 2>/dev/null | grep -v '^\.' | sort | tail -n1)"
     [ -n "$latest" ] || die "no fetched set for ${c} under $(fetch_root)/${c}; give the folder: estate ${name} push ${c} <src>"
     src="$(fetch_root)/${c}/${latest}"
@@ -572,7 +656,6 @@ cmd_push() {   # <estate> <container> [src] [--dry-run]
   for k in repos memory conversations logins; do
     [ -d "${src}/${k}" ] && [ ! -L "${src}/${k}" ] || die "${src} is not a fetched set: no ${k} folder in it"
   done
-  # copy's own confirmation (the per-folder counts, then a typed yes) comes from the mover.
   if [ -n "$dry" ]; then
     run_mover "$name" copy --dry-run --repo-dir "${src}/repos" --memory-dir "${src}/memory" \
       --conversations-dir "${src}/conversations" --logins-dir "${src}/logins" "$c"
@@ -582,13 +665,8 @@ cmd_push() {   # <estate> <container> [src] [--dry-run]
   fi
 }
 
-# ---- build: the cold start of a freshly installed box ----
-# The one-liner of the handbook (PROVIDER-BOX-INSTALL, step 4) run as root on the box over ssh, with the helper's answers filled
-# in from DNS. The helper PASSWORD is not something this command holds: the hook asks for it on the box's own terminal and it
-# is typed there (never argv, never a file). Default = a dry run that prints and runs nothing.
 
-# follow the newest step feed (state/logs/<lap>-steps.log) in the mounted seedbox folder, until interrupted.
-build_follow() {   # <estate>
+build_follow() {
   local name="$1" dir sf fd feed last_feed="" last_n=0 cur
   [ -n "${HOME:-}" ] || die "HOME is not set"
   sf="$(mount_state_file "$name")"
@@ -633,12 +711,8 @@ cmd_build() {
   case "$user" in *[!A-Za-z0-9._-]*) die "the user= entry in ${rec} is not a plain account name; nothing was sent" ;; esac
   case "$port" in *[!0-9]*) die "the port= entry in ${rec} is not a number; nothing was sent" ;; esac
   [ "$DNS_UNVERIFIED" = 0 ] || die "the zone's own name servers did not answer; these records came from your resolver and are not trusted to say where a new box sends its seedbox password. Nothing was sent."
-  # The box: the `Host <name>-box` entry. ssh connects to its HostName and Port as resolved here, not to the alias, so the
-  # pinned-key check below is on exactly the host:port connected to (an alias could add a HostKeyAlias or known-hosts file).
   need_ssh_entry "${name}-box" box
   bhost="$SSH_HOST"; bport="$SSH_PORT"
-  # What build really connects to is root@<host> -p <port>, which ssh matches against ~/.ssh/config again: these
-  # options pin the path and the key file, and a `Host` pattern that still changes the host or the key is refused.
   bopts=(-o StrictHostKeyChecking=yes -o ForwardAgent=no -o ProxyJump=none -o ProxyCommand=none -o KnownHostsCommand=none -o VerifyHostKeyDNS=no
          -o "UserKnownHostsFile=${HOME}/.ssh/known_hosts" -o GlobalKnownHostsFile=/dev/null -p "$bport")
   g="$(ssh -G "${bopts[@]}" "root@${bhost}" 2>/dev/null)" || die "ssh -G could not read your ~/.ssh/config (try: ssh -G root@${bhost}); nothing was sent"

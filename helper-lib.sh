@@ -1,4 +1,3 @@
-# shellcheck shell=bash
 
 : "${HELPER:=${PROVISIONER_HELPER:-}}"
 HELPER_PORT="${PROVISIONER_HELPER_PORT:-22}"
@@ -24,24 +23,24 @@ fi
 [ -n "$HELPER_MACS" ] && _HELPER_SSH_OPTS+=(-o MACs="$HELPER_MACS")
 
 _HELPER_DETECTED=""
-_HELPER_AUTH=""          # key | password
-_HELPER_EXEC=""          # 1 (exec channel usable) | 0 (SFTP-only)
+_HELPER_AUTH=""
+_HELPER_EXEC=""
 
 _helper_log() { printf '[helper-lib] %s\n' "$*" >&2; }
 
 _helper_log_quiet() {
   if declare -F _prov_quiet_sink >/dev/null 2>&1; then
-    _prov_quiet_sink "[helper-lib] $*"
+    _prov_quiet_sink "[helper-lib] $*" || true
   else
     _helper_log "$@"
   fi
 }
 
 HELPER_PASS_MODE="${PROVISIONER_HELPER_PASS_MODE:-auto}"
-_HELPER_ASKPASS_OK=""     # memo: 1 = this ssh honours SSH_ASKPASS_REQUIRE=force
-_HELPER_ASKPASS_DIR=""    # memo: a directory where a generated script actually EXECUTES
-_HELPER_ASKPASS_DIR_TRIED=""   # the memo KEY the line above was resolved for (see below)
-_HELPER_ASKPASS_WHY=""         # per-candidate verdicts from the last probe (for the failure text)
+_HELPER_ASKPASS_OK=""
+_HELPER_ASKPASS_DIR=""
+_HELPER_ASKPASS_DIR_TRIED=""
+_HELPER_ASKPASS_WHY=""
 
 _helper_askpass_candidates() {
   if [ -n "${PROVISIONER_ASKPASS_DIR:-}" ]; then printf '%s' "$PROVISIONER_ASKPASS_DIR"; return 0; fi
@@ -61,7 +60,7 @@ _helper_askpass_dir() {
   [ -n "${PROVISIONER_ASKPASS_DIR:-}" ] && override=1
   for d in $(_helper_askpass_candidates); do
     [ -n "$d" ] || continue
-    case "$seen" in *"|${d}|"*) continue ;; esac      # the creddir is usually /etc/provisioner
+    case "$seen" in *"|${d}|"*) continue ;; esac
     seen="${seen}|${d}|"
     if [ ! -d "$d" ]; then
       if [ -n "$override" ]; then
@@ -76,7 +75,7 @@ _helper_askpass_dir() {
       rm -f "$probe"; why="${why}${d}: the probe file could not be WRITTEN (full disk, or a read-only mount); "; continue; fi
     if ! chmod 700 "$probe" 2>/dev/null; then
       rm -f "$probe"; why="${why}${d}: the probe file could not be made executable (chmod refused); "; continue; fi
-    "$probe" >/dev/null 2>&1; rc=$?
+    rc=0; "$probe" >/dev/null 2>&1 || rc=$?
     rm -f "$probe"
     if [ "$rc" -eq 7 ]; then _HELPER_ASKPASS_DIR="$d"; _HELPER_ASKPASS_WHY="$why"; printf '%s' "$d"; return 0; fi
     case "$rc" in
@@ -108,7 +107,7 @@ _helper_askpass_supported() {
 }
 _helper_askpass_supported >/dev/null 2>&1 || :
 [ -n "$HELPER_PASS_FILE" ] && [ -f "$HELPER_PASS_FILE" ] && _helper_askpass_dir >/dev/null 2>&1
-: # keep the source-time status clean for `set -e` callers
+:
 
 _helper_askpass_usable() { _helper_askpass_supported && _helper_askpass_dir >/dev/null && [ -n "$_HELPER_ASKPASS_DIR" ]; }
 
@@ -146,9 +145,9 @@ _helper_pass_run() {
       ap="$(_helper_askpass_new)" || {
         _helper_log "could not create an EXECUTABLE askpass helper — set PROVISIONER_ASKPASS_DIR=<an exec-capable dir>, or install sshpass.$(_helper_askpass_audit)"
         return 255; }
+      rc=0
       PROVISIONER_ASKPASS_FILE="$HELPER_PASS_FILE" SSH_ASKPASS="$ap" \
-      SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-}" "${to[@]}" "$@"
-      rc=$?
+      SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-}" "${to[@]}" "$@" || rc=$?
       rm -f "$ap"
       return $rc
       ;;
@@ -188,11 +187,11 @@ _helper_sftp_session() {
   _SFTP_OUT=""; _SFTP_ERR=""; _SFTP_RC=0
   errf="$(mktemp "${TMPDIR:-/tmp}/prov-sftp-err.XXXXXX" 2>/dev/null)" || errf=""
   if [ -z "$errf" ]; then
-    _SFTP_OUT="$(printf '%s\n' "$1" | _helper_sftp_run 2>/dev/null)"; _SFTP_RC=$?
+    _SFTP_RC=0; _SFTP_OUT="$(printf '%s\n' "$1" | _helper_sftp_run 2>/dev/null)" || _SFTP_RC=$?
     _helper_log "could not create a temp file to keep the helper's replies apart from its own echo — this session is judged on its EXIT STATUS alone"
     return 0
   fi
-  _SFTP_OUT="$(printf '%s\n' "$1" | _helper_sftp_run 2>"$errf")"; _SFTP_RC=$?
+  _SFTP_RC=0; _SFTP_OUT="$(printf '%s\n' "$1" | _helper_sftp_run 2>"$errf")" || _SFTP_RC=$?
   _SFTP_ERR="$(cat "$errf" 2>/dev/null)"
   rm -f "$errf"
   return 0
@@ -266,7 +265,7 @@ _helper_auth_skip_reason() {
         printf 'password auth was NOT attempted — this host has no usable way to SUPPLY a password: no exec-capable SSH_ASKPASS directory and no sshpass. Set PROVISIONER_ASKPASS_DIR to an exec-capable dir, or install sshpass.%s' "$(_helper_askpass_audit)"; return 0; }
       ;;
   esac
-  return 0    # printed nothing ⇒ this auth WILL be attempted
+  return 0
 }
 
 _helper_auth_probe() {
@@ -292,7 +291,7 @@ _helper_reach() {
   local host out rc
   host="${HELPER#*@}"
   [ -n "$host" ] || { printf 'untestable'; return 0; }
-  out="$(timeout 5 bash -c 'exec 3<>/dev/tcp/"$0"/"$1"' "$host" "$HELPER_PORT" 2>&1)"; rc=$?
+  rc=0; out="$(timeout 5 bash -c 'exec 3<>/dev/tcp/"$0"/"$1"' "$host" "$HELPER_PORT" 2>&1)" || rc=$?
   [ "$rc" = 0 ] && { printf 'open'; return 0; }
   out="$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')"
   case "$out" in
@@ -309,7 +308,7 @@ _helper_reach() {
     *"no route to host"*|*"network is unreachable"*|*"host is unreachable"*|\
     *"connection timed out"*|*"timed out"*) printf 'unreachable'; return 0;;
   esac
-  [ "$rc" = 124 ] && { printf 'unreachable'; return 0; }   # `timeout` killed the connect
+  [ "$rc" = 124 ] && { printf 'unreachable'; return 0; }
   printf 'untestable'
 }
 
@@ -375,7 +374,7 @@ helper_detect() {
   local auth errf; _HELPER_DETECT_REFUSED=0; _HELPER_HOSTKEY_REFUSED=0
   errf="$(umask 077; mktemp "${TMPDIR:-/tmp}/prov-probe.XXXXXX" 2>/dev/null)" || errf=""
   _HELPER_PROBE_ERRF="$errf"
-  if _helper_crypt_alias; then   # #1203: the access path signs in once, through rclone - no raw sftp/ssh probe
+  if _helper_crypt_alias; then
     [ -z "$errf" ] || rm -f "$errf"; _HELPER_PROBE_ERRF=""
     _helper_alias_probe || return 1
     auth="$_HELPER_AUTH"
@@ -397,7 +396,7 @@ helper_detect() {
       fi
     fi
   fi
-  if _helper_crypt_alias; then _HELPER_EXEC=0   # #1203: no exec probe; the access path is file transfer only
+  if _helper_crypt_alias; then _HELPER_EXEC=0
   elif _HELPER_OP_TIMEOUT="$HELPER_PROBE_TIMEOUT" _helper_ssh_raw true >/dev/null 2>&1; then _HELPER_EXEC=1; else _HELPER_EXEC=0; fi
   _HELPER_DETECTED=1
   _helper_log_quiet "HELPER → port=${HELPER_PORT} auth=${_HELPER_AUTH} channel=$([ "$_HELPER_EXEC" = 1 ] && echo exec || echo sftp-only)"
@@ -454,7 +453,7 @@ _helper_crypt_alias_plain_folder() {
   _helper_crypt_session lsf "prov-crypt:"
   o="$_CRY_OUT"; r="$_CRY_RC"; _CRY_X_KEY="$xk"
   if [ "$r" -ne 0 ]; then
-    case "$r" in 3|4) _CRY_RC="$r"; return 0 ;; esac   # no root listing = nothing encrypted to read as empty
+    case "$r" in 3|4) _CRY_RC="$r"; return 0 ;; esac
     _CRY_ALIAS_OK=""; _helper_log "access path: could not list the folder to check it is not encrypted (rclone rc ${r}) - refusing"; return 2
   fi
   if _helper_crypt_looks_encrypted <<<"$o"; then
@@ -464,7 +463,7 @@ _helper_crypt_alias_plain_folder() {
 }
 _helper_crypt_ready() {
   local kf; kf="$(_helper_crypt_keyfile)"
-  if _helper_crypt_alias; then   # #1202: no key to check, only the tool, the host key and that the folder is not encrypted
+  if _helper_crypt_alias; then
     command -v rclone >/dev/null 2>&1 || { _helper_log "access path: rclone is not installed - install it"; return 2; }
     _helper_crypt_hostkey || return $?
     _helper_crypt_alias_plain_folder; return $?
@@ -479,7 +478,7 @@ _helper_crypt_hostkey_algs() {
   local kh h spec t out=""; kh="$(_helper_crypt_khfile)"; h="${HELPER#*@}"
   case "$HELPER_PORT" in ""|22) spec="$h" ;; *) spec="[$h]:$HELPER_PORT" ;; esac
   [ -f "$kh" ] || return 0
-  while read -r t; do   # read, not word-splitting: no globbing of odd known_hosts text
+  while read -r t; do
     case "$t" in ''|*[!A-Za-z0-9@._-]*) continue ;; esac
     [ "$t" = ssh-rsa ] && t="rsa-sha2-512 rsa-sha2-256 ssh-rsa"
     case " $out " in *" $t "*) ;; *) out="${out:+$out }$t" ;; esac
@@ -503,7 +502,7 @@ _helper_crypt_sftp_stanza() {
   printf 'set_modtime = false\ndisable_hashcheck = true\n'
   return 0
 }
-_helper_crypt_base() {   # rc 1 = a base that cannot be trusted (a '..' segment, a newline or a CR)
+_helper_crypt_base() {
   local b="${HELPER_PRESENCE_BASE-${REMOTE_DIR-${PROVISIONER_REMOTE_DIR-}}}"
   case "$b" in *$'\n'*|*$'\r'*) return 1 ;; esac
   while :; do case "$b" in /*) b="${b#/}" ;; ./*) b="${b#./}" ;; *) break ;; esac; done
@@ -511,7 +510,7 @@ _helper_crypt_base() {   # rc 1 = a base that cannot be trusted (a '..' segment,
   case "/${b}/" in */../*) return 1 ;; esac
   printf '%s' "${b%/}"
 }
-_helper_crypt_remote_stanza() {   # <obscured password> [<obscured salt>]
+_helper_crypt_remote_stanza() {
   local b; b="$(_helper_crypt_base)" || return 1
   printf '[prov-crypt]\ntype = crypt\nremote = prov-sftp:%s\nfilename_encryption = standard\ndirectory_name_encryption = true\npassword = %s\n' "$b" "$1"
   [ -z "${2:-}" ] || printf 'password2 = %s\n' "$2"
@@ -536,7 +535,7 @@ _helper_crypt_conf_dir() {
 _helper_crypt_conf_new() {
   local kf pw salt want; kf="$(_helper_crypt_keyfile)"
   _helper_crypt_conf_dir "${TMPDIR:-/tmp}" || return 1
-  if _helper_crypt_alias; then   # #1202: the same remote name over plain files, no key read
+  if _helper_crypt_alias; then
     ( umask 077
       { _helper_crypt_sftp_stanza || exit 1
         _helper_crypt_alias_stanza
@@ -546,7 +545,7 @@ _helper_crypt_conf_new() {
   pw="$(_helper_crypt_obscure "$kf" 1)"; [ -n "$pw" ] || { rm -rf "$_CRY_DIR"; _CRY_DIR=""; return 1; }
   salt="$(_helper_crypt_obscure "$kf" 2)"
   want="$(sed -n 2p "$kf" | tr -d '\r')"
-  if [ -n "$want" ] && [ -z "$salt" ]; then   # never silently drop password2
+  if [ -n "$want" ] && [ -z "$salt" ]; then
     _helper_log "crypt mode: the key file's salt (line 2) could not be obscured — refusing"
     rm -rf "$_CRY_DIR"; _CRY_DIR=""; return 1
   fi
@@ -563,7 +562,7 @@ _helper_crypt_abort() {
   [ -z "$_CRY_DIR" ] || rm -rf "$_CRY_DIR"
   _CRY_DIR=""; _helper_crypt_untrap
   case "$1" in INT) _CRY_SIGRC=130 ;; HUP) _CRY_SIGRC=129 ;; *) _CRY_SIGRC=143 ;; esac
-  kill -s "$1" "$BASHPID"   # the caller's own trap runs; if it does not exit, the session returns _CRY_SIGRC
+  kill -s "$1" "$BASHPID"
 }
 _helper_crypt_session() {
   local to=(); [ -n "${_HELPER_OP_TIMEOUT:-}" ] && to=(timeout -k 5 "$_HELPER_OP_TIMEOUT")
@@ -573,11 +572,11 @@ _helper_crypt_session() {
   trap '_helper_crypt_abort INT' INT; trap '_helper_crypt_abort TERM' TERM; trap '_helper_crypt_abort HUP' HUP
   local mk=_helper_crypt_conf_new; [ -z "$_CRY_X_KEY" ] || mk=_helper_crypt_x_conf_new
   "$mk" || { _CRY_ERR="could not build the rclone config"; _helper_log "crypt mode: $_CRY_ERR"; _helper_crypt_untrap; return 0; }
-  ( umask 077; exec "${to[@]}" rclone --config "${_CRY_DIR}/rclone.conf" --contimeout "${HELPER_CONNECT_TIMEOUT}s" --retries 1 --low-level-retries 1 "$@" >"${_CRY_DIR}/out" 2>"${_CRY_DIR}/err" </dev/null ) &   # 0600 downloads (#1075)
+  ( umask 077; exec "${to[@]}" rclone --config "${_CRY_DIR}/rclone.conf" --contimeout "${HELPER_CONNECT_TIMEOUT}s" --retries 1 --low-level-retries 1 "$@" >"${_CRY_DIR}/out" 2>"${_CRY_DIR}/err" </dev/null ) &
   _CRY_PID=$!
-  wait "$_CRY_PID" && _CRY_RC=0 || _CRY_RC=$?   # never a bare `wait`: it would abort a set -e caller mid-session
+  wait "$_CRY_PID" && _CRY_RC=0 || _CRY_RC=$?
   _CRY_PID=""
-  if [ -n "$_CRY_SIGRC" ]; then _CRY_RC="$_CRY_SIGRC"; _CRY_SIGRC=""; return 0; fi   # aborted; dir already gone
+  if [ -n "$_CRY_SIGRC" ]; then _CRY_RC="$_CRY_SIGRC"; _CRY_SIGRC=""; return 0; fi
   _CRY_OUT="$(cat "${_CRY_DIR}/out" 2>/dev/null)"
   _CRY_ERR="$(_helper_scrub_target "$(cat "${_CRY_DIR}/err" 2>/dev/null)")"
   rm -rf "$_CRY_DIR"; _CRY_DIR=""
@@ -592,17 +591,17 @@ _helper_crypt_p() {
   case "/${p}/" in */../*) return 1 ;; esac
   p="${p%/}"
   local b; b="$(_helper_crypt_base)" || return 1
-  if [ -n "$b" ] && [ -n "$p" ]; then   # #1228: spelled relative to the estate folder (empty = its root); a path outside it is refused
+  if [ -n "$b" ] && [ -n "$p" ]; then
     case "$p" in "$b") p="" ;; "$b"/*) p="${p#"$b"/}" ;; *) return 1 ;; esac
   fi
   printf 'prov-crypt:%s' "$p"
 }
-_helper_crypt_failure_kind() {   # auth | xport | other, off _CRY_ERR + _CRY_RC
+_helper_crypt_failure_kind() {
   if grep -qiE "$_HELPER_AUTH_RE" <<<"$_CRY_ERR"; then echo auth
   elif grep -qiE "$_HELPER_XPORT_RE" <<<"$_CRY_ERR"; then echo xport
   else case "$_CRY_RC" in 124|137|255|129|130|143) echo xport ;; *) echo other ;; esac; fi
 }
-_helper_crypt_missing() {   # the far end positively said "not there" (rclone exit 3/4)
+_helper_crypt_missing() {
   case "$_CRY_RC" in 3|4) [ "$(_helper_crypt_failure_kind)" = other ] ;; *) return 1 ;; esac
 }
 
@@ -614,9 +613,9 @@ _helper_crypt_canary_put() {
   _helper_crypt_session copyto -- "$f" "prov-crypt:${_HELPER_CRYPT_CANARY}"
   rm -f "$f"; [ "$_CRY_RC" -eq 0 ]
 }
-_helper_crypt_canary() {   # rc 0 the key is proven · 2 an absence/empty answer is NOT to be trusted
+_helper_crypt_canary() {
   [ "$_CRY_CANARY_OK" = 1 ] && return 0
-  _helper_crypt_alias && return 0   # #1202: plain files, nothing to prove - so an rclone exit 3 is a real absence
+  _helper_crypt_alias && return 0
   local out
   _helper_crypt_session lsf "prov-crypt:"
   if [ "$_CRY_RC" -ne 0 ]; then
@@ -628,10 +627,10 @@ _helper_crypt_canary() {   # rc 0 the key is proven · 2 an absence/empty answer
   fi
   out="$_CRY_OUT"
   if grep -qxF "$_HELPER_CRYPT_CANARY" <<<"$out"; then _CRY_CANARY_OK=1; return 0; fi
-  if [ -n "$(tr -d '[:space:]' <<<"$out")" ]; then   # real names decrypt: the key is right; heal the marker
+  if [ -n "$(tr -d '[:space:]' <<<"$out")" ]; then
     _helper_crypt_canary_put >/dev/null 2>&1; _CRY_CANARY_OK=1; return 0
   fi
-  _helper_crypt_session lsf "prov-sftp:$(_helper_crypt_base)"   # the estate folder's raw listing (#1228)
+  _helper_crypt_session lsf "prov-sftp:$(_helper_crypt_base)"
   if [ "$_CRY_RC" -ne 0 ]; then _helper_crypt_missing || return 2; _CRY_OUT=""; fi
   if [ -z "$(tr -d '[:space:]' <<<"$_CRY_OUT")" ] || [ "${PROVISIONER_HELPER_CRYPT_INIT:-}" = 1 ]; then
     _helper_crypt_canary_put || { _helper_log "crypt mode: could not write the key marker - refusing to trust an empty answer"; return 2; }
@@ -643,13 +642,13 @@ _helper_crypt_canary() {   # rc 0 the key is proven · 2 an absence/empty answer
 helper_crypt_marker_init() {
   helper_detect || return 2
   _helper_crypt_on || return 2
-  _helper_crypt_alias && return 0   # #1202: no key, no marker
-  local HELPER_PRESENCE_BASE="$1"   # #1228: the crypt remote is rooted at THIS folder for every call below
+  _helper_crypt_alias && return 0
+  local HELPER_PRESENCE_BASE="$1"
   local d; d="$(_helper_crypt_base)" || return 2
   _CRY_CANARY_OK=""
   _helper_crypt_session lsf "prov-crypt:"
-  if [ "$_CRY_RC" -ne 0 ]; then _helper_crypt_missing || return 2; _CRY_OUT=""; fi   # a folder not made yet is empty (#1228)
-  grep -qxF "$_HELPER_CRYPT_CANARY" <<<"$_CRY_OUT" && return 0   # already this key's folder
+  if [ "$_CRY_RC" -ne 0 ]; then _helper_crypt_missing || return 2; _CRY_OUT=""; fi
+  grep -qxF "$_HELPER_CRYPT_CANARY" <<<"$_CRY_OUT" && return 0
   if [ -n "$d" ]; then
     _helper_crypt_session lsf "prov-sftp:${d}"
     if [ "$_CRY_RC" -eq 0 ]; then
@@ -665,8 +664,8 @@ helper_crypt_marker_init() {
   PROVISIONER_HELPER_CRYPT_INIT=1 _helper_crypt_canary
 }
 _helper_crypt_skipped() { grep -qiE 'undecryptable|not decrypt|illegal base32' <<<"$_CRY_ERR"; }
-_helper_crypt_absent() {   # rc 1 absent (trusted) · 2 could not tell
-  _HELPER_CRYPT_UNNAMEABLE=""; _HELPER_CRYPT_UNNAMEABLE_NAME=""   # no stale cause from an earlier call (#1287)
+_helper_crypt_absent() {
+  _HELPER_CRYPT_UNNAMEABLE=""; _HELPER_CRYPT_UNNAMEABLE_NAME=""
   local sk=0; _helper_crypt_skipped && sk=1
   _helper_crypt_canary || return 2
   if [ "$sk" = 1 ] && [ "${HELPER_ABSENT_TOLERATE_PLAIN:-}" = 1 ] && [ -n "${1:-}" ]; then
@@ -709,16 +708,16 @@ _helper_crypt_stat() {
 
 _helper_crypt_presence() {
   local v
-  _HELPER_CRYPT_UNNAMEABLE=""; _HELPER_CRYPT_UNNAMEABLE_NAME=""   # set by _helper_crypt_absent (#1287)
+  _HELPER_CRYPT_UNNAMEABLE=""; _HELPER_CRYPT_UNNAMEABLE_NAME=""
   _helper_crypt_ready || return 2
-  _helper_crypt_stat "$1" >/dev/null; v=$?
+  v=0; _helper_crypt_stat "$1" >/dev/null || v=$?
   case "$v" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 _helper_crypt_put_verify() {
   local path="$1" src="${2:-}" want="" got rc
   [ -n "$src" ] && [ -f "$src" ] && want="$(wc -c < "$src" 2>/dev/null | tr -d '[:space:]')"
   case "$want" in *[!0-9]*) want="" ;; esac
-  got="$(_helper_crypt_stat "$path")"; rc=$?
+  rc=0; got="$(_helper_crypt_stat "$path")" || rc=$?
   case "$rc" in 0) ;; 1) return 1 ;; *) return 3 ;; esac
   [ -n "$want" ] || return 0
   if [ "$got" = "$want" ]; then _helper_put_verify_matched "$path" "$src" "$want"; return $?; fi
@@ -749,7 +748,7 @@ _helper_crypt_put() {
       if [ "$(_helper_crypt_failure_kind)" = auth ]; then _helper_log "put failed ($src → $dst): the helper REFUSED the login - not retried, a repeat can lock it: ${_CRY_ERR}"; return 1; fi
       why="rclone exited ${_CRY_RC} — whether '${dst}' landed is NOT established: ${_CRY_ERR}"
     else
-      _helper_crypt_put_verify "$dst" "$src"; v=$?
+      v=0; _helper_crypt_put_verify "$dst" "$src" || v=$?
       case "$v" in
         0) [ "$n" -gt 1 ] && _helper_log "put SUCCEEDED on attempt ${n} ($src → $dst)"; return 0 ;;
         1) why="rclone exited 0 but '${dst}' is NOT there afterwards" ;;
@@ -779,7 +778,7 @@ _helper_crypt_ls() {
     fi
     printf 'ssh: rclone listing of %s failed (rc %s): %s\n' "${1:-.}" "$_CRY_RC" "$_CRY_ERR" >&2; return 2
   fi
-  if [ -z "$(tr -d '[:space:]' <<<"$_CRY_OUT")" ]; then   # an EMPTY listing is only an empty directory under a proven key
+  if [ -z "$(tr -d '[:space:]' <<<"$_CRY_OUT")" ]; then
     _helper_crypt_foreign "${1:-.}" || return 2
     _helper_crypt_canary || { printf 'ssh: rclone listed %s as empty but the key is not proven (key/folder check)\n' "${1:-.}" >&2; return 2; }
     return 0
@@ -816,7 +815,7 @@ _helper_crypt_mkdir_p() {
   _helper_crypt_session mkdir "$rp"; [ "$_CRY_RC" -eq 0 ]
 }
 _helper_crypt_mkdir_plain() {
-  local rc; _helper_mkdir_exclusive_raw "$1"; rc=$?
+  local rc=0; _helper_mkdir_exclusive_raw "$1" || rc=$?
   if [ "$rc" = 2 ] && grep -qiE "$_HELPER_AUTH_RE" <<<"${_SFTP_ERR:-}"; then
     _helper_log "lock: the seedbox REFUSED the login - one attempt, not retried"
   fi
@@ -831,8 +830,8 @@ _helper_crypt_mkdir_exclusive() {
   if [ -n "$parent" ]; then
     _helper_crypt_session mkdir "prov-crypt:${parent}"; [ "$_CRY_RC" -eq 0 ] || return 2
   fi
-  local fb; fb="$(_helper_crypt_base)" || return 2; fb="${fb:+${fb}/}"   # the lock is a raw mkdir: login-relative, so the folder goes back on (#1228)
-  _helper_crypt_alias && { _helper_crypt_mkdir_plain "${fb}${path}"; return $?; }   # #1203: plain name, one raw sftp mkdir (see above)
+  local fb; fb="$(_helper_crypt_base)" || return 2; fb="${fb:+${fb}/}"
+  _helper_crypt_alias && { _helper_crypt_mkdir_plain "${fb}${path}"; return $?; }
   _helper_crypt_session cryptdecode --reverse "prov-crypt:" "$path"
   [ "$_CRY_RC" -eq 0 ] || return 2
   enc="$(awk -F'\t' 'NR==1{ v=$NF; sub(/^[ ]+/, "", v); sub(/[ ]+$/, "", v); print v }' <<<"$_CRY_OUT")"
@@ -844,7 +843,7 @@ _helper_crypt_mkdir_exclusive() {
 _helper_crypt_copy() {
   local a b; a="$(_helper_crypt_p "$1")" && b="$(_helper_crypt_p "$2")" || return 2
   _HELPER_OP_TIMEOUT="${PROVISIONER_HELPER_COPY_TIMEOUT:-1800}" _helper_crypt_session copyto -- "$a" "$b"
-  [ "$_CRY_RC" -eq 0 ]    # rclone writes a temp name and renames: never a half <dst>
+  [ "$_CRY_RC" -eq 0 ]
 }
 _helper_crypt_rename() {
   local a b; a="$(_helper_crypt_p "$1")" && b="$(_helper_crypt_p "$2")" || return 2
@@ -877,7 +876,7 @@ _helper_crypt_clear_tree() {
     if [ "$i" -le "$nfiles" ]; then cmd="deletefile"; else cmd="rmdir"; fi
     _helper_crypt_session "$cmd" "$rp"
     [ "$_CRY_RC" -eq 0 ] && continue
-    if [ "$cmd" = rmdir ]; then   # real rclone: rmdir is rc 1 for BOTH missing and non-empty — ask, don't infer
+    if [ "$cmd" = rmdir ]; then
       _helper_crypt_presence "$p"
       case $? in 1) continue ;; 0) rc=1; continue ;; *) return 2 ;; esac
     fi
@@ -904,12 +903,12 @@ _helper_put_verify_matched() {
   local path="$1" src="$2" size="$3" rc
   [ -n "$src" ] && [ -f "$src" ] || return 0
   case "$size" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$size" -lt "$HELPER_PUT_VERIFY_MAX" ] || return 0    # large upload: size-only (no seed round-trip)
-  _helper_verify_small_content "$path" "$src"; rc=$?
+  [ "$size" -lt "$HELPER_PUT_VERIFY_MAX" ] || return 0
+  rc=0; _helper_verify_small_content "$path" "$src" || rc=$?
   case "$rc" in
     0) return 0 ;;
     4) _helper_log "verify: '${path}' is the right SIZE (${size} bytes) on the helper but the BYTES DIFFER from what we sent — either a same-length corruption, or this upload never overwrote an OLDER copy sitting at that path"; return 4 ;;
-    *) # Could not fetch it back to compare. The size DID match, so the rc 0 contract ("there and
+    *)
        _helper_log "verify: '${path}' matched on size (${size} bytes) but the readback to confirm its CONTENT could not be done — treating the size match as the verdict"; return 0 ;;
   esac
 }
@@ -918,20 +917,20 @@ _helper_put_verify() {
   local path="$1" src="${2:-}" want="" got="" out rc
   if [ -n "$src" ] && [ -f "$src" ]; then
     want="$(wc -c < "$src" 2>/dev/null | tr -d '[:space:]')"
-    case "$want" in ''|*[!0-9]*) want="" ;; esac   # unreadable local size ⇒ existence-only
+    case "$want" in ''|*[!0-9]*) want="" ;; esac
   fi
   if [ "$_HELPER_EXEC" = 1 ]; then
     if [ -z "$want" ]; then
-      _helper_ssh_raw "test -e $(_shq "$path")" >/dev/null 2>&1; rc=$?
+      rc=0; _helper_ssh_raw "test -e $(_shq "$path")" >/dev/null 2>&1 || rc=$?
       case "$rc" in 0) return 0 ;; 1) return 1 ;; *) return 3 ;; esac
     fi
-    got="$(_helper_ssh_raw "if [ -f $(_shq "$path") ]; then wc -c < $(_shq "$path"); elif [ -e $(_shq "$path") ]; then echo NOTAFILE; else echo ABSENT; fi" 2>/dev/null)"; rc=$?
+    rc=0; got="$(_helper_ssh_raw "if [ -f $(_shq "$path") ]; then wc -c < $(_shq "$path"); elif [ -e $(_shq "$path") ]; then echo NOTAFILE; else echo ABSENT; fi" 2>/dev/null)" || rc=$?
     [ "$rc" -ne 0 ] && return 3
     got="$(printf '%s' "$got" | tr -d '[:space:]')"
     case "$got" in
       ABSENT)   return 1 ;;
       NOTAFILE) _helper_log "verify: '${path}' exists on the helper but is NOT a regular file — the ${want}-byte upload did not land on it"; return 4 ;;
-      ''|*[!0-9]*) return 3 ;;                     # an answer we cannot read a size out of
+      ''|*[!0-9]*) return 3 ;;
     esac
     if [ "$got" = "$want" ]; then _helper_put_verify_matched "$path" "$src" "$want"; return $?; fi
     _helper_log "verify: '${path}' is ${got} bytes on the helper, but the file we sent is ${want} bytes"
@@ -944,7 +943,7 @@ _helper_put_verify() {
   grep -qiE "$_HELPER_XPORT_RE" <<<"$replies" && return 3
   grep -qiE 'not found|no such file|can.?t ls' <<<"$replies" && return 1
   grep -qiE "$_HELPER_ERR_RE" <<<"$replies" && return 3
-  [ -z "$want" ] && return 0                        # existence-only (a directory, or no source)
+  [ -z "$want" ] && return 0
   got="$(printf '%s\n' "$out" | awk '
       $1 ~ /^[-dlbcps]/ && length($1) >= 10 && $5 ~ /^[0-9]+$/ { s = $5 }
       END { if (s != "") print s }')"
@@ -959,7 +958,7 @@ _helper_put_verify() {
 
 helper_put() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_put "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_put "$@"; return $?; }
   local src="$1" dst="$2" replies rc why n=1 back="${PROVISIONER_HELPER_PUT_BACKOFF:-2}"
   [ -f "$src" ] || { _helper_log "put: local source missing: $src"; return 2; }
   local tries="${PROVISIONER_HELPER_PUT_ATTEMPTS:-3}" budget="${PROVISIONER_HELPER_PUT_BUDGET:-}"
@@ -981,7 +980,7 @@ helper_put() {
         124|137) why="the upload was KILLED by the per-op cap (_HELPER_OP_TIMEOUT=${_HELPER_OP_TIMEOUT:-unset}s, rc ${rc}) before it finished — nothing about '${dst}' on the helper is established; raise that cap if this file is not small" ;;
         255)     why="the sftp session failed at the transport/auth layer (rc 255) — nothing about '${dst}' on the helper is established" ;;
         *)
-          _helper_put_verify "$dst" "$src"; v=$?
+          v=0; _helper_put_verify "$dst" "$src" || v=$?
           case "$v" in
             0) [ "$n" -gt 1 ] && _helper_log "put SUCCEEDED on attempt ${n} ($src → $dst)"
                return 0 ;;
@@ -1011,7 +1010,7 @@ helper_get() {
     [ "${_HELPER_DETECT_REFUSED:-0}" = 1 ] && { _helper_log "get ($1): the helper REFUSED the login - not retried"; return 2; }
     return 1
   fi
-  _helper_crypt_on && { _helper_crypt_get "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_get "$@"; return $?; }
   local src="$1" dst="$2" rc replies
   _helper_sftp_session "$(printf 'get %s %s\n' "$(_sftpq "$src")" "$(_sftpq "$dst")")"
   rc=$_SFTP_RC; replies="$_SFTP_ERR"
@@ -1037,7 +1036,7 @@ _helper_presence_base() {
 
 _helper_under() {
   if [ -z "$2" ]; then
-    case "$1" in /*) return 1 ;; *) return 0 ;; esac   # no layout ⇒ the login dir is ours
+    case "$1" in /*) return 1 ;; *) return 0 ;; esac
   fi
   case "$1" in "$2"|"$2"/*) return 0 ;; *) return 1 ;; esac
 }
@@ -1059,7 +1058,7 @@ _helper_presence_dirs() {
 }
 
 _helper_said_about() {
-  local text="$2" plain="${2//\\/}"      # a glob metacharacter comes back backslash-escaped
+  local text="$2" plain="${2//\\/}"
   case "$text" in
     *"\"${1}\""*|*"\"${1}/\""*|*"/${1}\""*|*"/${1}/\""*) return 0 ;;
   esac
@@ -1071,7 +1070,7 @@ _helper_said_about() {
 
 helper_presence() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_presence "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_presence "$@"; return $?; }
   local path="$1"
   if [ "$_HELPER_EXEC" = 1 ]; then _helper_presence_exec "$path"; return $?; fi
   _helper_presence_sftp "$path"
@@ -1155,13 +1154,13 @@ _helper_presence_sftp() {
 helper_exists() {
   helper_detect || return 2
   local v
-  helper_presence "$1"; v=$?
+  v=0; helper_presence "$1" || v=$?
   case "$v" in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
 _helper_gone() {
   local v
-  helper_exists "$1"; v=$?
+  v=0; helper_exists "$1" || v=$?
   case "$v" in
     1) return 0 ;;
     0) _helper_log "$2: $1 still present"; return 1 ;;
@@ -1171,13 +1170,13 @@ _helper_gone() {
 
 helper_mkdir_p() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_mkdir_p "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_mkdir_p "$@"; return $?; }
   local dir="$1"
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "mkdir -p $(_shq "$dir")" >/dev/null 2>&1; return $?
   fi
   local cmds="" acc="" part oldIFS="$IFS"
-  case "$dir" in /*) acc="" ;; esac       # leading slash handled by the empty first field
+  case "$dir" in /*) acc="" ;; esac
   IFS='/'
   for part in $dir; do
     [ -n "$part" ] || continue
@@ -1191,25 +1190,25 @@ helper_mkdir_p() {
   done
   IFS="$oldIFS"
   printf '%s' "$cmds" | _helper_sftp_run >/dev/null 2>&1
-  helper_exists "$dir"; local _mk=$?
-  if [ "$_mk" = 2 ]; then sleep "${PROVISIONER_HELPER_MKDIR_RETRY_PAUSE:-1}"; helper_exists "$dir"; _mk=$?; fi
+  local _mk=0; helper_exists "$dir" || _mk=$?
+  if [ "$_mk" = 2 ]; then sleep "${PROVISIONER_HELPER_MKDIR_RETRY_PAUSE:-1}"; _mk=0; helper_exists "$dir" || _mk=$?; fi
   return "$_mk"
 }
 
 helper_mkdir_exclusive() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_mkdir_exclusive "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_mkdir_exclusive "$@"; return $?; }
   _helper_mkdir_exclusive_raw "$1"
 }
 _helper_mkdir_exclusive_raw() {
   local dir="$1" out rc v
   if [ "$_HELPER_EXEC" = 1 ]; then
-    _helper_ssh_raw "mkdir $(_shq "$dir")" >/dev/null 2>&1; rc=$?
+    rc=0; _helper_ssh_raw "mkdir $(_shq "$dir")" >/dev/null 2>&1 || rc=$?
     case "$rc" in
       0)   return 0 ;;
-      255) return 2 ;;                       # ssh transport/channel failure, not a remote rc
-      *)   # The remote mkdir refused. EEXIST is the expected reason, but a missing parent or a
-           _helper_put_verify "$dir"; v=$?
+      255) return 2 ;;
+      *)
+           v=0; _helper_put_verify "$dir" || v=$?
            case "$v" in 0) return 1 ;; *) return 2 ;; esac ;;
     esac
   fi
@@ -1217,18 +1216,18 @@ _helper_mkdir_exclusive_raw() {
   rc=$_SFTP_RC; out="$_SFTP_ERR"
   if grep -qiE "$_HELPER_AUTH_RE" <<<"$out"; then return 2; fi
   if grep -qiE "$_HELPER_XPORT_RE" <<<"$out"; then return 2; fi
-  case "$rc" in 124|137|255) return 2 ;; esac  # killed by _HELPER_OP_TIMEOUT / session failure
+  case "$rc" in 124|137|255) return 2 ;; esac
   if grep -qiE "$_HELPER_ERR_RE" <<<"$out"; then
-    _helper_put_verify "$dir"; v=$?
+    v=0; _helper_put_verify "$dir" || v=$?
     case "$v" in 0) return 1 ;; *) return 2 ;; esac
   fi
-  _helper_put_verify "$dir"; v=$?
+  v=0; _helper_put_verify "$dir" || v=$?
   case "$v" in 0) return 0 ;; *) return 2 ;; esac
 }
 
 helper_copy() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_copy "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_copy "$@"; return $?; }
   local a="$1" b="$2"
   [ "$_HELPER_EXEC" = 1 ] || return 3
   _HELPER_OP_TIMEOUT="${PROVISIONER_HELPER_COPY_TIMEOUT:-1800}" \
@@ -1284,7 +1283,7 @@ _helper_crypt_x_conf_new() {
   fi
   ( umask 077
     { _helper_crypt_sftp_stanza || exit 1
-      if _helper_crypt_alias; then _helper_crypt_alias_stanza   # #1202
+      if _helper_crypt_alias; then _helper_crypt_alias_stanza
       else [ -z "${pw:-}" ] || _helper_crypt_remote_stanza "$pw" "$salt"; fi
       HELPER_PRESENCE_BASE="$_CRY_X_BASE" _helper_crypt_remote_stanza "$cpw" "$csalt" | sed 's/^\[prov-crypt\]$/[prov-crypt-child]/'
     } > "${_CRY_DIR}/rclone.conf" ) 2>/dev/null || { rm -rf "$_CRY_DIR"; _CRY_DIR=""; return 1; }
@@ -1293,7 +1292,7 @@ _helper_crypt_x_conf_new() {
 
 helper_rename() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_rename "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_rename "$@"; return $?; }
   local a="$1" b="$2" replies rc refused established
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "mv -f $(_shq "$a") $(_shq "$b")" >/dev/null 2>&1; return $?
@@ -1301,13 +1300,13 @@ helper_rename() {
   _helper_sftp_session "$(printf 'rename %s %s\n' "$(_sftpq "$a")" "$(_sftpq "$b")")"
   rc=$_SFTP_RC; replies="$_SFTP_ERR"
   refused=0; grep -qiE "$_HELPER_ERR_RE" <<<"$replies" && refused=1
-  [ "$rc" -eq 0 ] && [ "$refused" -eq 0 ] && return 0          # it went
+  [ "$rc" -eq 0 ] && [ "$refused" -eq 0 ] && return 0
 
   established=1
   grep -qiE "$_HELPER_AUTH_RE" <<<"$replies" && established=0
   grep -qiE "$_HELPER_XPORT_RE" <<<"$replies" && established=0
   case "$rc" in 124|137|255) established=0 ;; esac
-  [ "$refused" -eq 1 ] || established=0        # no refusal to act on ⇒ nothing to clear
+  [ "$refused" -eq 1 ] || established=0
   if [ "$established" -eq 0 ]; then
     _helper_log "rename ($a → $b) did not complete and NOTHING was removed — whether '${b}' exists on the helper is NOT established: $(_helper_sftp_said)"
     return 1
@@ -1324,7 +1323,7 @@ helper_rename() {
 
 helper_remove() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_remove "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_remove "$@"; return $?; }
   local path="$1"
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "rm -f $(_shq "$path")" >/dev/null 2>&1; return $?
@@ -1335,7 +1334,7 @@ helper_remove() {
 
 helper_rmdir() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_rmdir "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_rmdir "$@"; return $?; }
   local path="$1"
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "rmdir -- $(_shq "$path")" >/dev/null 2>&1
@@ -1347,7 +1346,7 @@ helper_rmdir() {
 
 helper_clear_tree() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_clear_tree "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_clear_tree "$@"; return $?; }
   local nfiles="${1:-}"
   shift 2>/dev/null || return 2
   case "$nfiles" in ''|*[!0-9]*) return 2 ;; esac
@@ -1382,21 +1381,21 @@ helper_clear_tree() {
     [ "$nf" -gt 0 ] && cmds="rm -f --${rmargs}
 "
     [ "$nd" -gt 0 ] && cmds="${cmds}rmdir --${rmdirargs}"
-    _helper_ssh_raw "$cmds" >/dev/null 2>&1; rc=$?
+    rc=0; _helper_ssh_raw "$cmds" >/dev/null 2>&1 || rc=$?
     case "$rc" in 0) return 0 ;; 255) return 2 ;; *) return 1 ;; esac
   fi
   _helper_sftp_session "$cmds"
   rc=$_SFTP_RC; out="$_SFTP_ERR"
   if grep -qiE "$_HELPER_AUTH_RE" <<<"$out"; then return 2; fi
   if grep -qiE "$_HELPER_XPORT_RE" <<<"$out"; then return 2; fi
-  case "$rc" in 124|137|255) return 2 ;; esac   # killed by _HELPER_OP_TIMEOUT / session failure
+  case "$rc" in 124|137|255) return 2 ;; esac
   if grep -qiE "$_HELPER_ERR_RE" <<<"$out"; then return 1; fi
   return 0
 }
 
 helper_ls_l() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_ls_l "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_ls_l "$@"; return $?; }
   local path="${1:-.}"
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "ls -la -- $(_shq "$path")"; return $?
@@ -1407,7 +1406,7 @@ helper_ls_l() {
 
 helper_ls() {
   helper_detect || return 2
-  _helper_crypt_on && { _helper_crypt_ls "$@"; return $?; }   # crypt mode (#1075)
+  _helper_crypt_on && { _helper_crypt_ls "$@"; return $?; }
   local path="${1:-.}"
   if [ "$_HELPER_EXEC" = 1 ]; then
     _helper_ssh_raw "ls -1 $(_shq "$path")"; return $?
