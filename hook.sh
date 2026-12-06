@@ -14,6 +14,7 @@ LIB_REMOTE="${SCRIPTS_REMOTE}/helper-lib.sh"
 DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
 VERSION_REMOTE="${_RD:+${_RD}/}version"
 ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
+ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
 HELPER_CACHE="/root/helper"
 PORT_CACHE="/root/helper-port"
 STATE_DIR="/etc/provisioner"
@@ -545,6 +546,7 @@ LIB_REMOTE="${SCRIPTS_REMOTE}/helper-lib.sh"
 DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
 VERSION_REMOTE="${_RD:+${_RD}/}version"
 ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
+ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
 
 foreign_estate_dir() {
   local est="${1:-}" rd="${2:-}" last parent
@@ -1214,6 +1216,7 @@ Nothing has been fetched or changed. Fix the cause, or name the directory: re-ru
     DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
     VERSION_REMOTE="${_RD:+${_RD}/}version"
     ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
+    ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
     RD_PROBE=0
     [[ $hook_probe_via == key && -n $keep ]] && hook_note_verified_id "$out"
     [[ -n $keep ]] && hook_probe_have_lib=1
@@ -1637,7 +1640,7 @@ _vbc_judge() {
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
       if [[ $kind == candidate ]] && ! _vbc_candidates_allowed; then
-        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (it is not marked as a test estate)"; continue
+        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (its seedbox folder does not say it is declared in the engine repository)"; continue
       fi
       ok="$kind"; break
     fi
@@ -1700,10 +1703,64 @@ verify_build_commit() {
   return $rc
 }
 
+_note_word() {
+  local w sz; sz="$(wc -c < "$1" 2>/dev/null)" || return 0
+  (( sz <= 64 )) || return 0
+  w="$(LC_ALL=C tr '\0' '?' < "$1")"
+  w="${w#"${w%%[![:space:]]*}"}"; w="${w%"${w##*[![:space:]]}"}"
+  printf '%s' "$w"
+}
 _vbc_candidates_allowed() {
-  local t; t="$(mktemp)" || return 1
-  if helper_get "$ACCEPT_CANDIDATES_REMOTE" "$t" 2>/dev/null && [[ "$(head -n 1 "$t" | tr -d '[:space:]')" == candidates ]]; then rm -f "$t"; return 0; fi
+  local t v rc=0; t="$(mktemp)" || return 1
+  if helper_get "$ESTATE_DECLARED_REMOTE" "$t" 2>/dev/null; then
+    v="$(_note_word "$t")"; rm -f "$t"
+    [[ $v == engine ]] && return 0
+    return 1
+  fi
+  rm -f "$t"
+  helper_exists "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 ]] || return 1
+  t="$(mktemp)" || return 1
+  if helper_get "$ACCEPT_CANDIDATES_REMOTE" "$t" 2>/dev/null && [[ "$(head -n 1 "$t" | tr -d '[:space:]')" == candidates ]]; then
+    rm -f "$t"
+    say "TRANSITION: this estate has no estate-declared note yet, and its old accept-candidates marker says candidates, so it is treated as declared in the engine repository for THIS RUN ONLY. The first build of a fully tested version writes the note; the old marker is no longer written by anything."
+    return 0
+  fi
   rm -f "$t"; return 1
+}
+
+_pin_estate_declared() {
+  local want have t rc=0
+  if [[ ! $estate =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+    warn "estate-declared note NOT written: the estate name is not a plain name, so the engine repository was not asked about it"; return 0
+  fi
+  if [[ -f "${REPO_DIR}/estates/${estate}/${estate}.yml" && ! -L "${REPO_DIR}/estates/${estate}/${estate}.yml" ]]; then want=engine; else want=settings; fi
+  helper_exists "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1 || rc=$?
+  t="$(mktemp)" || { warn "estate-declared note NOT written: no scratch file"; return 0; }
+  case "$rc" in
+    0)
+      if helper_get "$ESTATE_DECLARED_REMOTE" "$t" 2>/dev/null; then
+        have="$(_note_word "$t")"; have="${have:0:16}"; have="${have//[^a-z0-9]/?}"
+        if [[ $have == "$want" ]]; then log "estate-declared note already says ${have}, matching the verified version; left unchanged"
+        else
+          warn "estate-declared note says '${have}' but this verified version would write '${want}'. The note is NEVER overwritten, so it is LEFT UNCHANGED and this estate keeps behaving as '${have}'. If the note is wrong, the operator must look at it by hand."
+          milestone "WARNING: the estate-declared note disagrees with this verified version and was left unchanged"
+        fi
+      else
+        warn "estate-declared note exists but could not be read, so it was NOT compared and NOT overwritten; this estate builds fully tested versions only until it can be read"
+      fi ;;
+    1)
+      printf '%s\n' "$want" > "$t"
+      if helper_put "$t" "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1; then
+        say "recorded in this estate's seedbox folder that it is declared in: ${want} (estate-declared; written once, never overwritten)"
+        milestone "estate-declared note written: ${want}"
+      else
+        warn "could not write the estate-declared note (the build goes on); this estate builds fully tested versions only until a later gate-tagged build writes it"
+        milestone "WARNING: the estate-declared note could not be written"
+      fi ;;
+    *)  warn "could not establish whether the estate-declared note exists, so nothing was written (the build goes on)" ;;
+  esac
+  rm -f "$t"; return 0
 }
 export GIT_NO_REPLACE_OBJECTS=1
 if ! _sig_why="$(verify_build_commit "$REPO_DIR")"; then
@@ -1715,11 +1772,12 @@ fi
 _build_kind="${_sig_why:-}"
 unset _sig_why
 if [[ $_build_kind == candidate ]]; then
-  say "THIS IS A CANDIDATE BUILD: commit $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null) is signed as a candidate by a release signer, which is NOT a passed gate run. This estate accepts candidates because it is a test estate."
+  say "THIS IS A CANDIDATE BUILD: commit $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null) is signed as a candidate by a release signer, which is NOT a passed gate run. This estate accepts candidates because it is declared in the engine repository."
   log "build commit $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null) carries a release-signed CANDIDATE tag (not a gate pass) — running from it"
 else
   log "build commit $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null) carries a release-signed gate tag — running from it"
 fi
+[[ $_build_kind == gate ]] && _pin_estate_declared
 PROVISIONER_BUILD_COMMIT="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
 export PROVISIONER_BUILD_COMMIT
 PROVISIONER_BUILD_TAG_KIND=gate; [[ $_build_kind == candidate ]] && PROVISIONER_BUILD_TAG_KIND=candidate

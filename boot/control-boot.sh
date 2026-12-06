@@ -368,7 +368,7 @@ _vbc_judge() {
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
       if [[ $kind == candidate ]] && ! _vbc_candidates_allowed; then
-        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (it is not marked as a test estate)"; continue
+        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (its seedbox folder does not say it is declared in the engine repository)"; continue
       fi
       ok="$kind"; break
     fi

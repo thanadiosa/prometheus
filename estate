@@ -2,7 +2,7 @@
 _et="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../bootstrap/err-trap.sh"
 [[ -r $_et ]] && . "$_et"; declare -F err_trap_install >/dev/null && err_trap_install; unset _et
 
-ESTATE_REV=2026112901
+ESTATE_REV=2026113001
 set -uo pipefail
 export LC_ALL=C
 for v in ${!RCLONE_*}; do unset "$v"; done
@@ -244,6 +244,89 @@ cmd_status() {
 
 SFTP_R="ESTATESFTP"; CRYPT_R="ESTATECRYPT"
 
+INDEX_MARKERS=".trackerignore .nomedia .metadata_never_index"
+INDEX_PROCS="localsearch-3 tracker-miner-fs-3 baloo_file"
+index_canon() {
+  local p
+  for p in $INDEX_PROCS baloo_file_extractor; do
+    case "$1" in "$p"|"${p:0:15}") printf '%s' "$p"; return 0 ;; esac
+  done
+  return 1
+}
+index_running() {
+  local p n; command -v pgrep >/dev/null 2>&1 || return 1
+  for p in $INDEX_PROCS; do
+    for n in "$p" "${p:0:15}"; do pgrep -x "$n" >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }; done
+  done
+  return 1
+}
+keep_indexer_out() {
+  local d m dirs="" miss="" skip="" run="" have="" ok fresh
+  d="$(dirname "$1")"
+  while :; do
+    dirs="${dirs}${d}"$'\n'
+    [ "$d" = "${HOME}/mnt" ] && break
+    case "$d" in "${HOME}/mnt/"*) d="$(dirname "$d")" ;; *) break ;; esac
+  done
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    fresh=0; [ -e "$d" ] || fresh=1
+    case "$d" in "${HOME}/mnt"|"${HOME}/mnt/"*) ok=1 ;; *) ok="$fresh" ;; esac
+    if [ "$ok" = 0 ]; then skip="${skip}${skip:+ }${d}"; continue; fi
+    mkdir -p "$d" 2>/dev/null
+    for m in $INDEX_MARKERS; do
+      [ -e "$d/$m" ] || { : > "$d/$m"; } 2>/dev/null
+      if [ -e "$d/$m" ]; then case " $have " in *" $m "*) ;; *) have="${have}${have:+ }${m}" ;; esac
+      else miss="${miss}${d}/${m} "; fi
+    done
+  done <<EOK
+$dirs
+EOK
+  if [ -n "$miss" ] || [ -n "$skip" ]; then
+    if run="$(index_running)"; then
+      printf 'refusing to mount: the desktop search indexer %s is running and no ignore marker can be put above the mount folder: pick a mount folder inside a folder of its own, for example ~/mnt/...\n' "$run" >&2
+      return 1
+    fi
+    printf 'note: no search-ignore marker could be put above the mount folder; pick a mount folder inside a folder of its own, for example ~/mnt/... (no indexer is running now)\n' >&2
+  else
+    printf 'kept out of desktop search: %s are in place above the mount\n' "$have"
+  fi
+  return 0
+}
+mount_holders() {
+  local out=""
+  if command -v fuser >/dev/null 2>&1; then
+    out="$(fuser -vm "$1" 2>&1 | awk '{ for (i = 1; i < NF - 1; i++) if ($i ~ /^[0-9]+$/ && length($(i + 1)) == 5 && $(i + 1) ~ /^[.a-zA-Z]+$/) { print $(i + 2); break } }')"
+  fi
+  if [ -z "$out" ] && command -v lsof >/dev/null 2>&1; then
+    out="$(lsof +c 0 -F c -- "$1" 2>/dev/null </dev/null | sed -n 's/^c//p')"
+  fi
+  printf '%s\n' "$out" | tr -cd 'A-Za-z0-9._@+\n-' | sed '/^$/d' | sort -u
+}
+busy_report() {
+  local h hs="" idx="" c
+  for h in $(mount_holders "$1"); do
+    if c="$(index_canon "$h")"; then idx="$c"; h="$c"; fi
+    hs="${hs}${hs:+, }${h}"
+  done
+  if [ -z "$hs" ]; then printf 'something is using the mount, and no holder could be named; close what has it open, then unmount again\n' >&2; return 0; fi
+  printf 'the mount is busy: held by %s\n' "$hs" >&2
+  if [ -n "$idx" ]; then
+    case "$idx" in
+      baloo_file*) printf 'that is the desktop search indexer: it is now kept out by the markers set at mount; stop it with: balooctl suspend (or pkill -x %s), then unmount again\n' "${idx:0:15}" >&2 ;;
+      *) printf 'that is the desktop search indexer: it is now kept out by the markers set at mount; stop it with: systemctl --user stop %s (or pkill -x %s), then unmount again\n' "$idx" "${idx:0:15}" >&2 ;;
+    esac
+  else printf 'close what holds it, then unmount again\n' >&2; fi
+}
+umount_one() {
+  local dir="$1" rc
+  if [ "$(uname -s)" = Darwin ]; then umount "$dir"
+  elif have fusermount3; then fusermount3 -u "$dir"
+  elif have fusermount; then fusermount -u "$dir"
+  else umount "$dir"; fi
+  rc=$?
+  [ "$rc" = 0 ] || { busy_report "$dir"; die "could not unmount ${dir}"; }
+}
 mount_default_dir() { printf '%s/mnt/estate/%s' "$HOME" "$1"; }
 mount_state_file() { printf '%s/mount.%s' "$CFG_DIR" "$1"; }
 mounted_at() { mount 2>/dev/null | grep -F " on ${1} " >/dev/null; }
@@ -518,6 +601,7 @@ cmd_mount() {
     printf 'note: the old keyring entries %s-helper and %s-folder-key still work for now; one entry %s-vault (the vault password) replaces both, see the handbook page\n' "$name" "$name" "$name" >&2
   fi
 
+  keep_indexer_out "$dir" || exit 1
   mkdir -p "$dir" || die "cannot create ${dir}"
   [ -z "$(ls -A "$dir" 2>/dev/null)" ] || die "${dir} is not empty - pick an empty folder: estate ${name} mount <dir>"
 
@@ -549,15 +633,12 @@ cmd_umount() {
   [ -n "$dir" ] || dir="$(mount_default_dir "$name")"
   if ! mounted_at "$dir"; then rm -f "$sf"; die "nothing is mounted for ${name} (looked at ${dir})"; fi
   mount 2>/dev/null | grep -F " on ${dir} " | grep -q " fuse" || die "${dir} is not this command's mount; left alone"
-  if [ "$(uname -s)" = Darwin ]; then umount "$dir" || die "could not unmount ${dir} (something is using it?)"
-  elif have fusermount3; then fusermount3 -u "$dir" || die "could not unmount ${dir} (something is using it?)"
-  elif have fusermount; then fusermount -u "$dir" || die "could not unmount ${dir} (something is using it?)"
-  else umount "$dir" || die "could not unmount ${dir}"; fi
+  umount_one "$dir"
   rm -f "$sf"
   printf 'unmounted %s\n' "$dir"
 }
 
-MOVER_SHA256="4548c22f6cadc25a9d781b1152b74423c1ac4034515e8694c82d2c07811b9f47"
+MOVER_SHA256="035c4e2312c026924b20c9f5606f4e529a9a5cbad8d623e0eaaf953090fe49f5"
 MOVER_URL="${MIRROR_URL%/*}/dev-container-move.sh"
 
 sha256_of() {

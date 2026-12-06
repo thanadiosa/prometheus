@@ -62,6 +62,7 @@ maintenance.credential.dead.*      yes  high      -
 maintenance.credential.expiring.*  yes  normal    -
 maintenance.credential.unusable.*  yes  high      -
 maintenance.credential.unreachable yes  low       -
+maintenance.credential.list        yes  low       -
 maintenance.credential.*           no   normal    -
 maintenance.jenkins.failed       yes  high      -
 maintenance.jenkins.rolled_back  yes  normal    -
@@ -94,6 +95,8 @@ security.anomaly.found yes  high      -
 job.failed             yes  high      -
 job.skipped            yes  normal    -
 tests.gate.first_red   no   high      -
+tests.nightly.red      no   high      -
+tests.weekly.red       no   high      -
 backup.repo.damaged    no   normal    -
 secret.guard.leak      yes  high      -
 *                      no   normal    -

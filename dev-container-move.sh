@@ -91,6 +91,7 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 TARGET=devserver
 write_ssh_config() {
@@ -235,10 +236,16 @@ ${FETCH_BODY}" "$NAME" "$REMOTE_ROOT" "$STAGE_ABS" "$FKINDS" || die "the folder 
   verdict=0
   if [ "$have_mem" = 1 ]; then
     here="$(cd "${FINAL}/memory" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r "${SUMCMD[@]}")"
-    log "Memory checksums on the server (the container's own folder):"; sed 's/^/  /' "${FINAL}/memory.sha256" >&2
-    log "Memory checksums here:"; printf '%s\n' "$here" | sed 's/^/  /' >&2
+    hbytes="$(cd "${FINAL}/memory" && find . -type f -print0 | xargs -0 -r cat | wc -c | tr -d ' ')"
+    sdig="$(printf '%s\n' "$(cat "${FINAL}/memory.sha256")" | "${SUMCMD[@]}" | cut -c1-16)"; hdig="$(printf '%s\n' "$here" | "${SUMCMD[@]}" | cut -c1-16)"
+    log "Memory on the server: $(grep -c . "${FINAL}/memory.sha256") files, list digest ${sdig}"
+    log "Memory here: $(grep -c . <<<"$here") files, ${hbytes} bytes, list digest ${hdig}"
     if [ "$here" = "$(cat "${FINAL}/memory.sha256")" ]; then log "MATCH: the memory folder is identical on both sides ($(grep -c . <<<"$here") files)"
-    else log "MISMATCH: the memory folder differs between the server and here; fetch again"; verdict=1; fi
+    else
+      log "MISMATCH: the memory folder differs between the server and here; fetch again"; verdict=1
+      : > "${FINAL}/INCOMPLETE"
+      log "The fetched folder is marked INCOMPLETE (file INCOMPLETE inside it); do not restore from it."
+    fi
   else
     log "Memory was not fetched, so there is no checksum check."
   fi
