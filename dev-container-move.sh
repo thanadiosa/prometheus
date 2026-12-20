@@ -253,6 +253,35 @@ ${FETCH_BODY}" "$NAME" "$REMOTE_ROOT" "$STAGE_ABS" "$FKINDS" || die "the folder 
   exit "$verdict"
 fi
 
+read_volume() {
+  local volume=$1 image=$2 dest=$3 tries="${DEVCOPY_READ_TRIES:-5}" pause="${DEVCOPY_READ_PAUSE:-2}" try=1 ps
+  while :; do
+    find "$dest" -mindepth 1 -delete || die "could not empty ${dest} before reading the logins"
+    ps=(0 0)
+    docker run --rm --pull never --network none --read-only --cap-drop ALL \
+      -v "${volume}:/v:ro" --entrypoint tar "$image" -C /v -cf - . | tar -xf - -C "$dest" || ps=("${PIPESTATUS[@]}")
+    [ "${ps[1]}" -eq 0 ] || die "could not unpack the logins read from docker volume ${volume} (writer exit ${ps[1]})"
+    [ "${ps[0]}" -eq 0 ] && break
+    [ "${ps[0]}" -eq 1 ] || die "could not read docker volume ${volume} (reader exit ${ps[0]})"
+    [ "$try" -lt "$tries" ] || die "the container kept writing to its logins while they were read (${tries} tries in a row), so no consistent copy could be made. Stop or idle the session in the container for a moment and run the copy again"
+    log "the logins changed while being read (try ${try} of ${tries}); reading them again"
+    try=$((try+1)); sleep "$pause"
+  done
+}
+
+json_ok() {
+  if command -v python3 >/dev/null 2>&1; then python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" >/dev/null 2>&1
+  elif command -v jq >/dev/null 2>&1; then jq -e . "$1" >/dev/null 2>&1
+  else die "cannot check the logins: neither python3 nor jq is installed here"; fi
+}
+check_logins_json() {
+  local f
+  for f in .credentials.json .claude.json; do
+    [ -e "$1/$f" ] || continue
+    json_ok "$1/$f" || die "the copied ${f} does not parse as JSON (it was probably torn while being read); nothing was sent. Run the copy again"
+  done
+}
+
 if [ -z "$REPO_SRC" ]; then
   [ "$NAME" = prometheus ] || die "give the checkout of ${NAME}: --repo-dir"
   REPO_SRC=$REPO_DIR_SELF
@@ -266,9 +295,8 @@ if [ -z "$LOGINS_SRC" ]; then
   [ -n "$IMAGE" ] || die "cannot read the container's logins: no --logins-dir and no devcontainer image (--image)"
   LOGINS_SRC="${WORK}/claude"; mkdir -p "$LOGINS_SRC"
   docker volume inspect "$VOLUME" >/dev/null 2>&1 || die "docker volume ${VOLUME} does not exist (pass --volume, or --logins-dir)"
-  docker run --rm --pull never --network none --read-only --cap-drop ALL \
-    -v "${VOLUME}:/v:ro" --entrypoint tar "$IMAGE" -C /v -cf - . | tar -xf - -C "$LOGINS_SRC" \
-    || die "could not read docker volume ${VOLUME}"
+  read_volume "$VOLUME" "$IMAGE" "$LOGINS_SRC"
+  check_logins_json "$LOGINS_SRC"
 fi
 [ -n "$CONV_SRC" ] || CONV_SRC="${LOGINS_SRC}/projects"
 SRC_repos=$REPO_SRC; SRC_memory=$MEM_SRC; SRC_conversations=$CONV_SRC; SRC_logins=$LOGINS_SRC

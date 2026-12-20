@@ -14,7 +14,8 @@ DEPLOY_KEY="${SSH_DIR}/github_deploy"
 GIT_ASKPASS_HELPER="${STATE_DIR}/git-askpass.sh"
 FETCH_ONE="${STATE_DIR}/fetch-one.sh"
 
-REPO_DIR="${PROVISIONER_REPO_DIR:-/opt/provisioner}"
+PROVISIONER_REPO_DIR_BAKED="/opt/provisioner"
+REPO_DIR="${PROVISIONER_REPO_DIR:-$PROVISIONER_REPO_DIR_BAKED}"
 REPO_URL="git@github.com:parrhasia/prometheus.git"
 CONTROL_INIT="${REPO_DIR}/bootstrap/control-init.sh"
 VERSION_FILE="${STATE_DIR}/version"
@@ -32,6 +33,8 @@ fi
 
 log() { printf '\n[control-boot] %s\n' "$*" >&2; }
 die() { printf '\n[control-boot] ERROR: %s\n' "$*" >&2; exit 1; }
+[[ -d $STATE_DIR ]] || install -d -m 0700 "$STATE_DIR" || die "could not create ${STATE_DIR}"
+( umask 022; printf '%s\n' "$REPO_DIR" > "${STATE_DIR}/repo-dir" ) || die "could not write ${STATE_DIR}/repo-dir"
 
 ref_is_sane() {
   local r="${1:-}" t
@@ -90,17 +93,16 @@ if [[ -n $PROVISIONER_CLEAR_OLD_POOL && ! $PROVISIONER_CLEAR_OLD_POOL =~ ^[A-Za-
 fi
 [[ -n $PROVISIONER_CLEAR_OLD_POOL ]] && log "this run was asked to clear the pool a previous install left: ${PROVISIONER_CLEAR_OLD_POOL}"
 
+RETRY_REFUSED_HINT="reboot this node"
 RETRY_MAX_ATTEMPTS="${PROVISIONER_FETCH_RETRIES:-8}"
 RETRY_BASE_DELAY="${PROVISIONER_FETCH_BASE_DELAY:-5}"
 RETRY_MAX_DELAY="${PROVISIONER_FETCH_MAX_DELAY:-60}"
-
 retry_backoff() {
-  local attempt=1 delay="$RETRY_BASE_DELAY"
-  local rc
+  local attempt=1 delay="$RETRY_BASE_DELAY" rc
   while :; do
     "$@"; rc=$?
     (( rc == 0 )) && return 0
-    if (( rc == 2 )); then log "the helper REFUSED the credential - not retrying (a repeat can lock the login); fix the helper password and reboot this node"; return 2; fi
+    if (( rc == 2 )); then log "the helper REFUSED the credential - not retrying (a repeat can lock the login); fix the helper password and ${RETRY_REFUSED_HINT:-re-run}"; return 2; fi
     (( attempt >= RETRY_MAX_ATTEMPTS )) && return 1
     log "fetch attempt ${attempt}/${RETRY_MAX_ATTEMPTS} failed — helper may be transiently unreachable; retrying in ${delay}s"
     sleep "$delay"
@@ -143,10 +145,13 @@ foreign_estate_dir() {
   [[ -n $last && $last != "$est" ]] || return 1
   printf '%s' "$last"
 }
+foreign_estate_sentence() {
+  printf "this box says it is %s but the seedbox directory it was pointed at is %s's — the hook was started for the wrong estate; re-run it for %s." "${1:-}" "${2:-}" "${1:-}"
+}
 if wrong_estate_dir="$(foreign_estate_dir "$estate" "$REMOTE_DIR")"; then
   remote_dir_where="${REMOTE_DIR_FILE}, written by needle.sh's cloud-init snippet"
   [[ -n ${PROVISIONER_REMOTE_DIR+x} ]] && remote_dir_where="PROVISIONER_REMOTE_DIR in this node's environment"
-  die "this box says it is ${estate} but the seedbox directory it was pointed at is ${wrong_estate_dir}'s — the hook was started for the wrong estate; re-run it for ${estate}.
+  die "$(foreign_estate_sentence "$estate" "$wrong_estate_dir")
 The directory is '${REMOTE_DIR}', from ${remote_dir_where}; the estate name is from ${ESTATE_FILE}.
 Nothing has been fetched: this node would otherwise pull ${wrong_estate_dir}'s vault password and open ${estate}'s vault with it, and report that the vault password is wrong.
 Fix it on the PVE HOST, not here — the pair is threaded hook → needle → this node's cloud-init — and re-run the hook for ${estate}."
@@ -211,24 +216,28 @@ This node cannot clone the provisioner repo without it, and there is no staged c
 [[ -s $DEPLOY_KEY ]] || { rm -f "$DEPLOY_KEY"; die "the deploy key fetched from ${DEPLOY_KEY_REMOTE} is EMPTY — re-stage it on the helper and reboot this node."; }
 chmod 0600 "$DEPLOY_KEY"
 
-if head -c 64 "$DEPLOY_KEY" 2>/dev/null | grep -q -- '-----BEGIN'; then
-  log "github credential is an SSH key — cloning over SSH"
-  install -d -m 0700 /root/.ssh
-  printf '%s\n' \
-    'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
-    'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=' \
-    'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=' \
-    > /root/.ssh/known_hosts_github
-  chmod 0644 /root/.ssh/known_hosts_github
-  export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_github -o GlobalKnownHostsFile=/dev/null"
-else
-  log "github credential is a token — cloning over HTTPS"
-  printf '%s' "$(tr -d '[:space:]' < "$DEPLOY_KEY")" > "$DEPLOY_KEY"
-  REPO_URL="https://x-access-token@github.com/parrhasia/prometheus.git"
-  printf '#!/usr/bin/env bash\nexec cat %q\n' "$DEPLOY_KEY" > "$GIT_ASKPASS_HELPER"
-  chmod 0700 "$GIT_ASKPASS_HELPER"
-  export GIT_ASKPASS="$GIT_ASKPASS_HELPER" GIT_TERMINAL_PROMPT=0
-fi
+GITHUB_HOST_KEYS="$(printf '%s\n' \
+  'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
+  'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=' \
+  'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=')"
+git_credential_setup() {
+  if head -c 64 "$DEPLOY_KEY" 2>/dev/null | grep -q -- '-----BEGIN'; then
+    log "github credential is an SSH key — cloning over SSH"
+    install -d -m 0700 /root/.ssh
+    [[ -n ${GITHUB_HOST_KEYS:-} ]] || die "no GitHub host keys are carried by this script - refusing to clone without them. Nothing has been provisioned."
+    printf '%s\n' "$GITHUB_HOST_KEYS" > /root/.ssh/known_hosts_github
+    chmod 0644 /root/.ssh/known_hosts_github
+    export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_github -o GlobalKnownHostsFile=/dev/null"
+  else
+    log "github credential is a token — cloning over HTTPS"
+    printf '%s' "$(tr -d '[:space:]' < "$DEPLOY_KEY")" > "$DEPLOY_KEY"
+    REPO_URL="https://x-access-token@github.com/parrhasia/prometheus.git"
+    printf '#!/usr/bin/env bash\nexec cat %q\n' "$DEPLOY_KEY" > "$GIT_ASKPASS_HELPER"
+    chmod 0700 "$GIT_ASKPASS_HELPER"
+    export GIT_ASKPASS="$GIT_ASKPASS_HELPER" GIT_TERMINAL_PROMPT=0
+  fi
+}
+git_credential_setup
 
 resolve_ref() {
   local d="$1" r="$2" c sha
@@ -367,8 +376,8 @@ _vbc_judge() {
     || { echo "the checkout has no readable commit"; return 1; }
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
-      if [[ $kind == candidate ]] && ! _vbc_candidates_allowed; then
-        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (its seedbox folder does not say it is declared in the engine repository)"; continue
+      if [[ $kind == candidate ]] && ! _vbc_candidates_allowed "$d" "$allowed"; then
+        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate is not declared in the engine repository's newest fully tested version (estates/<name>/<name>.yml on main), so it builds fully tested versions only"; continue
       fi
       ok="$kind"; break
     fi
@@ -426,7 +435,7 @@ verify_build_commit() {
   done <<< "${HOOK_CANDIDATE_SIGNERS:-}"
   cat "$allowed" "${scratch}/allowed-candidate-only" > "${scratch}/allowed-candidate"
   if (( n == 0 )); then echo "this hook carries no release keys"; rc=1
-  else _vbc_judge "$d" "$allowed"; rc=$?; fi
+  else rc=0; _vbc_judge "$d" "$allowed" || rc=$?; fi
   rm -rf "$scratch"
   return $rc
 }

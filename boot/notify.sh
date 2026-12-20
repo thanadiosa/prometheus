@@ -232,6 +232,19 @@ _nosend_tag=""
 [[ ${PROVISIONER_NOTIFY_NO_SEND:-0} == 1 ]] && _nosend_tag=" nosend=1"
 _base="event=${EVENT} glob=${R_GLOB} estate=${NOTIFY_ESTATE:-unset}${_nosend_tag}${SAFE_DETAIL:+ detail=\"${SAFE_DETAIL}\"}"
 
+_quiet_on() {
+  local qf="${NOTIFY_DIR}/quiet" exp="" now
+  [[ -r $qf ]] || return 1
+  read -r exp _ < "$qf" 2>/dev/null || true
+  [[ $exp =~ ^[0-9]{1,12}$ ]] || return 1
+  printf -v now '%(%s)T' -1
+  (( exp > now ))
+}
+if [[ $EVENT != decommission.verdict.* ]] && _quiet_on; then
+  _journal "route=quiet ${_base}"
+  exit 0
+fi
+
 if (( R_SEND == 0 )); then
   _journal "route=log-only ${_base}"
   exit 0

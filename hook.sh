@@ -13,15 +13,14 @@ SECRETS_REMOTE="${_RD:+${_RD}/}secrets"
 LIB_REMOTE="${SCRIPTS_REMOTE}/helper-lib.sh"
 DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
 VERSION_REMOTE="${_RD:+${_RD}/}version"
-ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
-ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
 HELPER_CACHE="/root/helper"
 PORT_CACHE="/root/helper-port"
 STATE_DIR="/etc/provisioner"
 HELPER_PASS_FILE="${STATE_DIR}/helper-pass"
 DEPLOY_KEY="${STATE_DIR}/github_deploy"
 GIT_ASKPASS_HELPER="${STATE_DIR}/git-askpass.sh"
-REPO_DIR="${PROVISIONER_REPO_DIR:-/opt/provisioner}"
+PROVISIONER_REPO_DIR_BAKED="/opt/provisioner"
+REPO_DIR="${PROVISIONER_REPO_DIR:-$PROVISIONER_REPO_DIR_BAKED}"
 REPO_URL="git@github.com:parrhasia/prometheus.git"
 NEEDLE_MAIN="${REPO_DIR}/bootstrap/needle.sh"
 estate="${PROVISIONER_ESTATE:-$(hostname -s 2>/dev/null || true)}"
@@ -222,10 +221,10 @@ Nothing has been changed on this host."
 done
 
 hook_dns_txt_signed() {
-  local name="$1" out
+  local name="$1" out secs="${2:-20}"
   local filt='s/^[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+TXT[[:space:]]+//p'
   command -v delv >/dev/null 2>&1 || return 0
-  out="$(timeout 20 delv -t TXT "$name" 2>/dev/null)"
+  out="$(timeout "$secs" delv -t TXT "$name" 2>/dev/null)"
   if grep -qx '; fully validated' <<<"$out"; then
     sed -n -E "$filt" <<<"$out" | tr -d '"'
   fi
@@ -253,6 +252,20 @@ hook_published_fp() {
   else
     warn "the helper record publishes a host-key fingerprint of the wrong shape; ignoring it."
   fi
+  return 0
+}
+hook_published_shape() {
+  local est="${1:-}" name txt tok v=""
+  [[ $est =~ ^[a-z][a-z0-9-]{0,30}$ ]] || return 0
+  [[ $helper_server == "helper.${est}."?* ]] || return 0
+  command -v delv >/dev/null 2>&1 || return 0
+  name="_${helper_server}"
+  txt="$(hook_dns_txt_signed "$name" 8)"
+  [[ -n $txt ]] || return 0
+  for tok in $txt; do
+    [[ $tok == shape=* ]] && { v="${tok#shape=}"; break; }
+  done
+  case "$v" in own|shared) printf '%s' "$v" ;; esac
   return 0
 }
 hook_pin_helper_key() {
@@ -312,6 +325,7 @@ Nothing has been changed on this host."
 hook_pin_helper_key
 
 install -d -m 0700 "$STATE_DIR" || die "could not create ${STATE_DIR}"
+( umask 022; printf '%s\n' "$REPO_DIR" > "${STATE_DIR}/repo-dir" ) || die "could not write ${STATE_DIR}/repo-dir"
 auth_hint="${PROVISIONER_HELPER_AUTH:-}"
 auth_hint_src=""
 [[ -n $auth_hint ]] && auth_hint_src='env'
@@ -426,7 +440,7 @@ hook_crypt_vault_from_file() {
     die "${f} looks like the long key ansible-vault uses on a migrated estate, not the vault password. Name the password file instead (~/.vault-${PROVISIONER_ESTATE}.master). If the password really is 64 hex characters, set PROVISIONER_VAULT_MASTER_OK=1."
   fi
   if ! hook_crypt_weak "$vp"; then unset vp; die "$HOOK_CRYPT_WEAK_MSG"; fi
-  hook_crypt_derive_store "$vp"; rc=$?; unset vp
+  rc=0; hook_crypt_derive_store "$vp" || rc=$?; unset vp
   log "the vault password file ${f} was read; remove it when this run is done"
   return $rc
 }
@@ -467,7 +481,7 @@ hook_crypt_key_interview() {
           weakdie=""
           IFS= read -rsp "vault password again: " pw2 <"$hook_tty_dev"; printf '\n' >"$hook_tty_dev"
           if [[ $pw != "$pw2" ]]; then unset pw pw2; say "the two entries did not match, try again"; continue; fi
-          hook_crypt_derive_store "$pw"; salt=$?; unset pw pw2
+          salt=0; hook_crypt_derive_store "$pw" || salt=$?; unset pw pw2
           (( salt == 0 )) || die "could not work out and store the key (python3 needed) - nothing was stored"
           unset salt; log "the seedbox encryption key was worked out from the vault password and stored at ${HELPER_CRYPT_KEY}"; break ;;
         g|G)
@@ -545,8 +559,6 @@ SECRETS_REMOTE="${_RD:+${_RD}/}secrets"
 LIB_REMOTE="${SCRIPTS_REMOTE}/helper-lib.sh"
 DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
 VERSION_REMOTE="${_RD:+${_RD}/}version"
-ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
-ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
 
 foreign_estate_dir() {
   local est="${1:-}" rd="${2:-}" last parent
@@ -558,8 +570,11 @@ foreign_estate_dir() {
   [[ -n $last && $last != "$est" ]] || return 1
   printf '%s' "$last"
 }
+foreign_estate_sentence() {
+  printf "this box says it is %s but the seedbox directory it was pointed at is %s's — the hook was started for the wrong estate; re-run it for %s." "${1:-}" "${2:-}" "${1:-}"
+}
 if wrong_estate_dir="$(foreign_estate_dir "$estate" "$_RD")"; then
-  die "this box says it is ${estate} but the seedbox directory it was pointed at is ${wrong_estate_dir}'s — the hook was started for the wrong estate; re-run it for ${estate}.
+  die "$(foreign_estate_sentence "$estate" "$wrong_estate_dir")
 The directory is '${_RD}', chosen from ${RD_SRC}.
 Nothing has been fetched and nothing has been changed on this box: both facts above are known before the first byte leaves the helper.
 If this box is really meant to build ${wrong_estate_dir}, the estate name is the PVE hostname (SPEC §14.6) — install it under that name, or re-run with PROVISIONER_ESTATE=${wrong_estate_dir} for a standalone run."
@@ -577,9 +592,11 @@ if [[ -e "${CONV_DIR}/phase" && ! -e "${CONV_DIR}/done" ]]; then
 fi
 log "raw-PVE gate OK — PVE $(pveversion 2>/dev/null | sed -n 's|^pve-manager/\([0-9.]*\).*|\1|p' || true), running as root (the FULL pre-flight runs from the checkout, below)"
 
+SEEDBOX_CIPHERS=aes128-ctr
+SEEDBOX_MACS=hmac-sha2-256
 cm_opts=()
-[[ -n ${PROVISIONER_HELPER_CIPHERS-aes128-ctr} ]] && cm_opts+=(-o Ciphers="${PROVISIONER_HELPER_CIPHERS-aes128-ctr}")
-[[ -n ${PROVISIONER_HELPER_MACS-hmac-sha2-256} ]] && cm_opts+=(-o MACs="${PROVISIONER_HELPER_MACS-hmac-sha2-256}")
+[[ -n ${PROVISIONER_HELPER_CIPHERS-$SEEDBOX_CIPHERS} ]] && cm_opts+=(-o Ciphers="${PROVISIONER_HELPER_CIPHERS-$SEEDBOX_CIPHERS}")
+[[ -n ${PROVISIONER_HELPER_MACS-$SEEDBOX_MACS} ]] && cm_opts+=(-o MACs="${PROVISIONER_HELPER_MACS-$SEEDBOX_MACS}")
 sftp_opts=(-o PreferredAuthentications=password -o PubkeyAuthentication=no
            -o NumberOfPasswordPrompts=1 -o StrictHostKeyChecking=yes
            -o ConnectTimeout=15 "${cm_opts[@]}" -P "$port")
@@ -603,25 +620,46 @@ if [[ -n ${PROVISIONER_HELPER_ID:-} ]]; then
   fi
 fi
 
-hook_askpass_ok() {
+_helper_ssh_askpass_capable() {
   local maj min
   maj="$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1/p')"
   min="$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\2/p')"
-  [[ -n $maj && -n $min ]] || return 1
-  (( maj > 8 || (maj == 8 && min >= 4) ))
+  [ -n "$maj" ] && [ -n "$min" ] && { [ "$maj" -gt 8 ] || { [ "$maj" -eq 8 ] && [ "$min" -ge 4 ]; }; }
+}
+_helper_askpass_probe_dir() {
+  local d="$1" probe rc
+  _HELPER_ASKPASS_PROBE_WHY=""
+  probe="$(umask 077; mktemp "${d}/.prov-askpass-probe.XXXXXX" 2>/dev/null)" || {
+    _HELPER_ASKPASS_PROBE_WHY="${d}: mktemp failed (full or read-only filesystem?)"; return 1; }
+  if ! printf '#!/bin/sh\nexit 7\n' > "$probe" 2>/dev/null; then
+    rm -f "$probe"; _HELPER_ASKPASS_PROBE_WHY="${d}: the probe file could not be WRITTEN (full disk, or a read-only mount)"; return 1; fi
+  if ! chmod 700 "$probe" 2>/dev/null; then
+    rm -f "$probe"; _HELPER_ASKPASS_PROBE_WHY="${d}: the probe file could not be made executable (chmod refused)"; return 1; fi
+  rc=0; "$probe" >/dev/null 2>&1 || rc=$?
+  rm -f "$probe"
+  [ "$rc" -eq 7 ] && return 0
+  case "$rc" in
+    126) _HELPER_ASKPASS_PROBE_WHY="${d}: exec DENIED (rc 126) — this mount is noexec" ;;
+    127) _HELPER_ASKPASS_PROBE_WHY="${d}: exec failed, rc 127 — no /bin/sh to interpret it?" ;;
+    *)   _HELPER_ASKPASS_PROBE_WHY="${d}: the probe ran but exited ${rc}, not 7" ;;
+  esac
+  return 1
+}
+_helper_askpass_program() {
+  printf '#!/bin/sh\n'
+  printf '# GENERATED by the provisioner boot chain — carries NO credential.\n'
+  printf 'IFS= read -r p < "$PROVISIONER_ASKPASS_FILE"\n'
+  printf '[ -n "$p" ] || exit 1\n'
+  printf 'printf %%s "$p"\n'
 }
 
 hook_askpass_dir=""
 hook_find_askpass_dir() {
   [[ -n $hook_askpass_dir ]] && { printf '%s' "$hook_askpass_dir"; return 0; }
-  local d probe
+  local d
   for d in ${PROVISIONER_ASKPASS_DIR:-/etc/provisioner /run ${TMPDIR:-/tmp} /tmp}; do
     [[ -n $d && -d $d && -w $d ]] || continue
-    probe="$(umask 077; mktemp "${d}/.prov-askpass-probe.XXXXXX" 2>/dev/null)" || continue
-    printf '#!/bin/sh\nexit 7\n' > "$probe" 2>/dev/null && chmod 700 "$probe" 2>/dev/null
-    "$probe" >/dev/null 2>&1
-    if [[ $? -eq 7 ]]; then rm -f "$probe"; hook_askpass_dir="$d"; printf '%s' "$d"; return 0; fi
-    rm -f "$probe"
+    if _helper_askpass_probe_dir "$d"; then hook_askpass_dir="$d"; printf '%s' "$d"; return 0; fi
   done
   return 1
 }
@@ -629,27 +667,23 @@ hook_find_askpass_dir() {
 hook_sftp_to=()
 hook_sftp_pass() {
   local ap rc
-  if [[ ${PROVISIONER_HELPER_PASS_MODE:-auto} != sshpass ]] && hook_askpass_ok \
+  if [[ ${PROVISIONER_HELPER_PASS_MODE:-auto} != sshpass ]] && _helper_ssh_askpass_capable \
      && hook_find_askpass_dir >/dev/null && [[ -n $hook_askpass_dir ]]; then
     ap="$(umask 077; mktemp "${hook_askpass_dir}/.prov-askpass.XXXXXX" 2>/dev/null)" || return 255
-    { printf '#!/bin/sh\n'
-      printf '# GENERATED by hook.sh (issue #104) — carries NO credential.\n'
-      printf 'IFS= read -r p < "$PROVISIONER_ASKPASS_FILE"\n'
-      printf '[ -n "$p" ] || exit 1\n'
-      printf 'printf %%s "$p"\n'; } > "$ap" || { rm -f "$ap"; return 255; }
+    _helper_askpass_program > "$ap" || { rm -f "$ap"; return 255; }
     chmod 700 "$ap" || { rm -f "$ap"; return 255; }
+    rc=0
     PROVISIONER_ASKPASS_FILE="$HELPER_PASS_FILE" SSH_ASKPASS="$ap" \
     SSH_ASKPASS_REQUIRE=force DISPLAY="${DISPLAY:-}" \
-      "${hook_sftp_to[@]}" sftp "${sftp_opts[@]}" -- "$helper" 2>&1
-    rc=$?
+      "${hook_sftp_to[@]}" sftp "${sftp_opts[@]}" -- "$helper" 2>&1 || rc=$?
     rm -f "$ap"
     return $rc
   fi
   if command -v sshpass >/dev/null 2>&1; then
-    "${hook_sftp_to[@]}" sshpass -f "$HELPER_PASS_FILE" sftp "${sftp_opts[@]}" -- "$helper" 2>&1
-    return $?
+    "${hook_sftp_to[@]}" sshpass -f "$HELPER_PASS_FILE" sftp "${sftp_opts[@]}" -- "$helper" 2>&1 || return $?
+    return 0
   fi
-  if hook_askpass_ok; then
+  if _helper_ssh_askpass_capable; then
     printf 'ssh_askpass: no executable location — every candidate directory is unwritable or mounted noexec\n'
   else
     printf 'no password transport: this OpenSSH predates SSH_ASKPASS_REQUIRE=force and sshpass is absent\n'
@@ -733,12 +767,18 @@ HELPER_PORT="${PROVISIONER_HELPER_PORT:-22}"
 HELPER_KEY="${PROVISIONER_HELPER_ID:-${HELPER_ID:-/root/.ssh/id_ed25519}}"
 HELPER_PASS_FILE="${PROVISIONER_HELPER_PASS_FILE:-/etc/provisioner/helper-pass}"
 HELPER_CONNECT_TIMEOUT="${PROVISIONER_HELPER_CONNECT_TIMEOUT:-15}"
-HELPER_CIPHERS="${PROVISIONER_HELPER_CIPHERS-aes128-ctr}"
-HELPER_MACS="${PROVISIONER_HELPER_MACS-hmac-sha2-256}"
+SEEDBOX_CIPHERS=aes128-ctr
+SEEDBOX_MACS=hmac-sha2-256
+HELPER_CIPHERS="${PROVISIONER_HELPER_CIPHERS-$SEEDBOX_CIPHERS}"
+HELPER_MACS="${PROVISIONER_HELPER_MACS-$SEEDBOX_MACS}"
 _HELPER_SSH_OPTS=(-o StrictHostKeyChecking=yes -o ConnectTimeout="${HELPER_CONNECT_TIMEOUT}")
 [ "${PROVISIONER_HELPER_TOFU:-}" = 1 ] && _HELPER_SSH_OPTS[1]="StrictHostKeyChecking=accept-new"
-[ -n "$HELPER_CIPHERS" ] && _HELPER_SSH_OPTS+=(-o Ciphers="$HELPER_CIPHERS")
-[ -n "$HELPER_MACS" ] && _HELPER_SSH_OPTS+=(-o MACs="$HELPER_MACS")
+_helper_ssh_opts_algs() {
+  [ -n "$HELPER_CIPHERS" ] && _HELPER_SSH_OPTS+=(-o Ciphers="$HELPER_CIPHERS")
+  [ -n "$HELPER_MACS" ] && _HELPER_SSH_OPTS+=(-o MACs="$HELPER_MACS")
+  return 0
+}
+_helper_ssh_opts_algs
 _HELPER_AUTH=""
 P=""
 _HELPER_AUTH_RE='permission denied ?\(|permission denied, please|authentication failed|no more authentication methods|too many authentication failures|access denied|unable to authenticate'
@@ -899,7 +939,7 @@ crypt_get() {
   fi
   timeout -k 5 "${PROVISIONER_CRYPT_FETCH_TIMEOUT:-120}" rclone --config "${D}/rclone.conf" --contimeout "${HELPER_CONNECT_TIMEOUT}s" --retries 1 --low-level-retries 1 \
     copyto -- "$rp" "$(_helper_crypt_local "$TMPDST")" >/dev/null 2>"${D}/err" </dev/null &
-  P=$!; wait "$P"; rc=$?
+  P=$!; rc=0; wait "$P" || rc=$?
   [ "$rc" = 0 ] && { [ -s "$TMPDST" ] && mv -f "$TMPDST" "$dst" && return 0; rm -f "$TMPDST"; say "rclone exited 0 but ${dst} is empty or missing"; return 1; }
   err="$(_scrub < "${D}/err")"
   if grep -qiE "$_HELPER_AUTH_RE" <<<"$err"; then kind=auth
@@ -940,12 +980,12 @@ hook_crypt_fetch_one() {
   local rc=4
   hook_crypt_pick_key
   if [[ $auth_hint != password && -n $hook_crypt_key ]]; then
-    hook_crypt_get key "$1" "$2"; rc=$?
+    rc=0; hook_crypt_get key "$1" "$2" || rc=$?
     if (( rc == 0 )); then hook_verified_id="$hook_crypt_key"; hook_verified_how=observed; hook_probe_via=crypt-key; return 0; fi
     (( rc == 2 || rc == 4 )) || return "$rc"
   fi
   [[ -s $HELPER_PASS_FILE ]] || return "$rc"
-  hook_crypt_get password "$1" "$2"; rc=$?
+  rc=0; hook_crypt_get password "$1" "$2" || rc=$?
   (( rc == 0 )) && hook_probe_via=crypt-password
   return "$rc"
 }
@@ -953,7 +993,7 @@ hook_crypt_probe() {
   local w="$1" i rc worst=0 c
   for i in 0 1; do
     c="${2}"; (( i )) && c="${3}"
-    HOOK_CRYPT_RD="$c" hook_crypt_fetch_one "${c:+${c}/}scripts/helper-lib.sh" "${w}/c${i}"; rc=$?
+    rc=0; HOOK_CRYPT_RD="$c" hook_crypt_fetch_one "${c:+${c}/}scripts/helper-lib.sh" "${w}/c${i}" || rc=$?
     case "$rc" in
       0) ;;
       3) printf 'remote open("%s"): No such file or directory\n' "$c" ;;
@@ -976,11 +1016,11 @@ fetch_lib() {
   local out rc key_fail=""
   if hook_crypt_on; then
     if (( RD_PROBE )); then
-      hook_probe_remote_dir "$estate"; rc=$?
+      rc=0; hook_probe_remote_dir "$estate" || rc=$?
       (( rc == 0 )) || return "$rc"
       (( hook_probe_have_lib )) && [[ -s ./helper-lib.sh ]] && return 0
     fi
-    hook_crypt_fetch_one "$LIB_REMOTE" ./helper-lib.sh; rc=$?
+    rc=0; hook_crypt_fetch_one "$LIB_REMOTE" ./helper-lib.sh || rc=$?
     case "$rc" in
       0) return 0 ;;
       1) fetch_fail_reason="the encrypted helper fetch hit a transport fault"; return 1 ;;
@@ -989,15 +1029,16 @@ fetch_lib() {
     esac
   fi
   if (( RD_PROBE )); then
-    hook_probe_remote_dir "$estate"; rc=$?
+    rc=0; hook_probe_remote_dir "$estate" || rc=$?
     (( rc == 0 )) || return "$rc"
     (( hook_probe_have_lib )) && [[ -s ./helper-lib.sh ]] && return 0
   fi
   if [[ $auth_hint != password ]]; then
+    rc=0
     out="$(timeout "${PROVISIONER_HELPER_PROBE_TIMEOUT:-25}" \
       scp -v -P "$port" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes \
         "${cm_opts[@]}" "${key_id_opt[@]}" \
-        -- "${helper}:${LIB_REMOTE}" ./helper-lib.sh 2>&1)"; rc=$?
+        -- "${helper}:${LIB_REMOTE}" ./helper-lib.sh 2>&1)" || rc=$?
     if [[ $rc -eq 0 && -s ./helper-lib.sh ]]; then
       hook_note_verified_id "$out"
       return 0
@@ -1010,7 +1051,7 @@ fetch_lib() {
     fetch_fail_reason="key auth did not work (${key_fail:-no key attempt}) and no helper password is available at ${HELPER_PASS_FILE}"
     return 2
   fi
-  out="$(printf 'get %s ./helper-lib.sh\n' "$LIB_REMOTE" | hook_sftp_pass)"; rc=$?
+  rc=0; out="$(printf 'get %s ./helper-lib.sh\n' "$LIB_REMOTE" | hook_sftp_pass)" || rc=$?
   [[ $rc -eq 0 && -s ./helper-lib.sh ]] && return 0
   rm -f ./helper-lib.sh
   local class; class="$(classify_ssh_failure "$out" "$rc")"
@@ -1091,7 +1132,7 @@ pw_probe_out=""; pw_probe_rc=0; pw_probe_class=""; pw_probe_fate=""; pw_probe_wh
 if [[ -s $HELPER_PASS_FILE ]] && hook_access_path_only; then
   log "access path: the password is proven by the first fetch, not by a separate sign-in"
 elif [[ -s $HELPER_PASS_FILE ]]; then
-  pw_probe_out="$(printf 'exit\n' | hook_sftp_pass)"; pw_probe_rc=$?
+  pw_probe_rc=0; pw_probe_out="$(printf 'exit\n' | hook_sftp_pass)" || pw_probe_rc=$?
   pw_probe_class="$(classify_ssh_failure "$pw_probe_out" "$pw_probe_rc")"
   if [[ $pw_probe_class == auth ]] && ! _pw_probe_offered_password "$pw_probe_out"; then
     pw_probe_why="the helper turned the LOGIN down without offering a password method at all, so this password was never actually tried"
@@ -1127,15 +1168,16 @@ hook_probe_transport() {
   local cmds out="" rc=255 t="${PROVISIONER_HELPER_PROBE_TIMEOUT:-25}"
   cmds="$(cat)"; hook_probe_via=""
   if [[ $auth_hint != password ]]; then
+    rc=0
     out="$(printf '%s\n' "$cmds" | sed 's/^/-/' | timeout "$t" \
       sftp -v -b - -P "$port" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes \
-        "${cm_opts[@]}" "${key_id_opt[@]}" -- "$helper" 2>&1)"; rc=$?
+        "${cm_opts[@]}" "${key_id_opt[@]}" -- "$helper" 2>&1)" || rc=$?
     if [[ $rc -eq 0 ]]; then hook_probe_via=key; printf '%s\n' "$out"; return 0; fi
     case "$(classify_ssh_failure "$out" "$rc")" in transport|banned) printf '%s\n' "$out"; return "$rc";; esac
   fi
   if [[ -s $HELPER_PASS_FILE ]]; then
     hook_sftp_to=(timeout "$t")
-    hook_sftp_pass <<<"$cmds"; rc=$?
+    rc=0; hook_sftp_pass <<<"$cmds" || rc=$?
     hook_sftp_to=()
     (( rc == 0 )) && hook_probe_via=password
     return $rc
@@ -1167,8 +1209,8 @@ hook_probe_remote_dir() {
   for i in 0 1; do
     cmds+="get ${cands[i]:+${cands[i]}/}scripts/helper-lib.sh ${work}/c${i}"$'\n'
   done
-  if hook_crypt_on; then hook_crypt_probe "$work" "${cands[0]}" "${cands[1]}" > "${work}/out"; rc=$?
-  else hook_probe_transport <<<"$cmds" > "${work}/out"; rc=$?; fi
+  if hook_crypt_on; then rc=0; hook_crypt_probe "$work" "${cands[0]}" "${cands[1]}" > "${work}/out" || rc=$?
+  else rc=0; hook_probe_transport <<<"$cmds" > "${work}/out" || rc=$?; fi
   out="$(<"${work}/out")"
   nf="$(grep -c -i -e 'no such file' -e 'not found' <<<"$out")"
   for i in 0 1; do [[ -s ${work}/c${i} ]] || missing=$((missing + 1)); done
@@ -1215,8 +1257,6 @@ Nothing has been fetched or changed. Fix the cause, or name the directory: re-ru
     LIB_REMOTE="${SCRIPTS_REMOTE}/helper-lib.sh"
     DEPLOY_KEY_REMOTE="${SECRETS_REMOTE}/github_deploy"
     VERSION_REMOTE="${_RD:+${_RD}/}version"
-    ACCEPT_CANDIDATES_REMOTE="${_RD:+${_RD}/}accept-candidates"
-    ESTATE_DECLARED_REMOTE="${_RD:+${_RD}/}estate-declared"
     RD_PROBE=0
     [[ $hook_probe_via == key && -n $keep ]] && hook_note_verified_id "$out"
     [[ -n $keep ]] && hook_probe_have_lib=1
@@ -1241,7 +1281,7 @@ max_attempts="${PROVISIONER_HOOK_FETCH_MAX_ATTEMPTS:-$HOOK_FETCH_MAX_ATTEMPTS_DE
 [[ $max_attempts =~ ^[0-9]+$ ]] && (( max_attempts >= 1 )) || max_attempts=$HOOK_FETCH_MAX_ATTEMPTS_DEFAULT
 hook_fetch_retries=0
 while :; do
-  fetch_lib; fetch_rc=$?
+  fetch_rc=0; fetch_lib || fetch_rc=$?
   [[ $fetch_rc -eq 0 ]] && break
   if [[ $fetch_rc -eq 3 ]]; then
     die "could not fetch helper-lib.sh — ${fetch_fail_reason}"
@@ -1291,6 +1331,14 @@ fi
 [[ -n $auth_hint ]] && export PROVISIONER_HELPER_AUTH="$auth_hint" PROVISIONER_HELPER_AUTH_SRC="$auth_hint_src"
 export PROVISIONER_HELPER_AUTH_CACHE="${PROVISIONER_HELPER_AUTH_CACHE:-$HELPER_AUTH_CACHE}"
 export PROVISIONER_REMOTE_DIR="$_RD"
+unset PROVISIONER_HELPER_ACCOUNT PROVISIONER_HELPER_ACCOUNT_SRC
+_hk_shape="$(hook_published_shape "$estate")"
+if [[ -n $_hk_shape ]]; then
+  export PROVISIONER_HELPER_ACCOUNT="$_hk_shape" PROVISIONER_HELPER_ACCOUNT_SRC="signed-record"
+  log "the estate's signed helper record states the login shape: ${_hk_shape}"
+else
+  log "the estate's helper record states no login shape (shape=own|shared), or it could not be read signed; none is staged"
+fi
 PREREPO_FINGERPRINTS=""
 _log_prerepo_fingerprints() {
   local f h out=""
@@ -1313,8 +1361,9 @@ _log_prerepo_fingerprints() {
 }
 _log_prerepo_fingerprints
 
-HOOK_LIB_SHA256="50b37132db92317b005afae6d38db8c9d73ef8dd70c28c2bf17190e296333ee6"
-HOOK_LIB_URL="${PROVISIONER_HOOK_LIB_URL:-https://raw.githubusercontent.com/thanadiosa/prometheus/main/helper-lib.sh}"
+HOOK_LIB_SHA256="d632ea188f0bdfbb13edd54dca69db78d4c668b785950e3e14dcb651253b8c24"
+PUBLIC_MIRROR_RAW_BASE="https://raw.githubusercontent.com/thanadiosa/prometheus/main"
+HOOK_LIB_URL="${PROVISIONER_HOOK_LIB_URL:-${PUBLIC_MIRROR_RAW_BASE}/helper-lib.sh}"
 hook_fetch_pinned_lib() {
   local try tries d tmp url="$HOOK_LIB_URL"
   [[ $url == https://* ]] && url+="?h=${HOOK_LIB_SHA256}"
@@ -1358,7 +1407,7 @@ hook_select_lib
 
 
 _hd_err="$(mktemp 2>/dev/null)" || _hd_err=/dev/null
-helper_detect 2>"$_hd_err"; _hd_rc=$?
+_hd_rc=0; helper_detect 2>"$_hd_err" || _hd_rc=$?
 _hd_last=""
 if [[ -s $_hd_err ]]; then
   cat "$_hd_err" >&2
@@ -1497,24 +1546,28 @@ fi
 chmod 0600 "$DEPLOY_KEY"
 milestone "github deploy key pulled from the seedbox — cloning the provisioner repo next"
 
-if head -c 64 "$DEPLOY_KEY" 2>/dev/null | grep -q -- '-----BEGIN'; then
-  log "github credential is an SSH key — cloning over SSH"
-  install -d -m 0700 /root/.ssh
-  printf '%s\n' \
-    'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
-    'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=' \
-    'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=' \
-    > /root/.ssh/known_hosts_github
-  chmod 0644 /root/.ssh/known_hosts_github
-  export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_github -o GlobalKnownHostsFile=/dev/null"
-else
-  log "github credential is a token — cloning over HTTPS"
-  printf '%s' "$(tr -d '[:space:]' < "$DEPLOY_KEY")" > "$DEPLOY_KEY"
-  REPO_URL="https://x-access-token@github.com/parrhasia/prometheus.git"
-  printf '#!/usr/bin/env bash\nexec cat %q\n' "$DEPLOY_KEY" > "$GIT_ASKPASS_HELPER"
-  chmod 0700 "$GIT_ASKPASS_HELPER"
-  export GIT_ASKPASS="$GIT_ASKPASS_HELPER" GIT_TERMINAL_PROMPT=0
-fi
+GITHUB_HOST_KEYS="$(printf '%s\n' \
+  'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' \
+  'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=' \
+  'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=')"
+git_credential_setup() {
+  if head -c 64 "$DEPLOY_KEY" 2>/dev/null | grep -q -- '-----BEGIN'; then
+    log "github credential is an SSH key — cloning over SSH"
+    install -d -m 0700 /root/.ssh
+    [[ -n ${GITHUB_HOST_KEYS:-} ]] || die "no GitHub host keys are carried by this script - refusing to clone without them. Nothing has been provisioned."
+    printf '%s\n' "$GITHUB_HOST_KEYS" > /root/.ssh/known_hosts_github
+    chmod 0644 /root/.ssh/known_hosts_github
+    export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts_github -o GlobalKnownHostsFile=/dev/null"
+  else
+    log "github credential is a token — cloning over HTTPS"
+    printf '%s' "$(tr -d '[:space:]' < "$DEPLOY_KEY")" > "$DEPLOY_KEY"
+    REPO_URL="https://x-access-token@github.com/parrhasia/prometheus.git"
+    printf '#!/usr/bin/env bash\nexec cat %q\n' "$DEPLOY_KEY" > "$GIT_ASKPASS_HELPER"
+    chmod 0700 "$GIT_ASKPASS_HELPER"
+    export GIT_ASKPASS="$GIT_ASKPASS_HELPER" GIT_TERMINAL_PROMPT=0
+  fi
+}
+git_credential_setup
 
 resolve_ref() {
   local d="$1" r="$2" c sha
@@ -1539,7 +1592,7 @@ run_git_step() {
   local okline="$1"; shift
   [[ ${1:-} == -- ]] && shift
   local out rc
-  out="$("$@" 2>&1)"; rc=$?
+  rc=0; out="$("$@" 2>&1)" || rc=$?
   if (( rc == 0 )); then
     [[ -n $okline ]] && log "$okline"
   else
@@ -1639,8 +1692,8 @@ _vbc_judge() {
     || { echo "the checkout has no readable commit"; return 1; }
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
-      if [[ $kind == candidate ]] && ! _vbc_candidates_allowed; then
-        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate builds gate tags only (its seedbox folder does not say it is declared in the engine repository)"; continue
+      if [[ $kind == candidate ]] && ! _vbc_candidates_allowed "$d" "$allowed"; then
+        reasons+="${reasons:+; }the commit has a valid candidate tag, but this estate is not declared in the engine repository's newest fully tested version (estates/<name>/<name>.yml on main), so it builds fully tested versions only"; continue
       fi
       ok="$kind"; break
     fi
@@ -1698,69 +1751,20 @@ verify_build_commit() {
   done <<< "${HOOK_CANDIDATE_SIGNERS:-}"
   cat "$allowed" "${scratch}/allowed-candidate-only" > "${scratch}/allowed-candidate"
   if (( n == 0 )); then echo "this hook carries no release keys"; rc=1
-  else _vbc_judge "$d" "$allowed"; rc=$?; fi
+  else rc=0; _vbc_judge "$d" "$allowed" || rc=$?; fi
   rm -rf "$scratch"
   return $rc
 }
 
-_note_word() {
-  local w sz; sz="$(wc -c < "$1" 2>/dev/null)" || return 0
-  (( sz <= 64 )) || return 0
-  w="$(LC_ALL=C tr '\0' '?' < "$1")"
-  w="${w#"${w%%[![:space:]]*}"}"; w="${w%"${w##*[![:space:]]}"}"
-  printf '%s' "$w"
-}
 _vbc_candidates_allowed() {
-  local t v rc=0; t="$(mktemp)" || return 1
-  if helper_get "$ESTATE_DECLARED_REMOTE" "$t" 2>/dev/null; then
-    v="$(_note_word "$t")"; rm -f "$t"
-    [[ $v == engine ]] && return 0
-    return 1
-  fi
-  rm -f "$t"
-  helper_exists "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1 || rc=$?
-  [[ $rc == 1 ]] || return 1
-  t="$(mktemp)" || return 1
-  if helper_get "$ACCEPT_CANDIDATES_REMOTE" "$t" 2>/dev/null && [[ "$(head -n 1 "$t" | tr -d '[:space:]')" == candidates ]]; then
-    rm -f "$t"
-    say "TRANSITION: this estate has no estate-declared note yet, and its old accept-candidates marker says candidates, so it is treated as declared in the engine repository for THIS RUN ONLY. The first build of a fully tested version writes the note; the old marker is no longer written by anything."
-    return 0
-  fi
-  rm -f "$t"; return 1
-}
-
-_pin_estate_declared() {
-  local want have t rc=0
-  if [[ ! $estate =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
-    warn "estate-declared note NOT written: the estate name is not a plain name, so the engine repository was not asked about it"; return 0
-  fi
-  if [[ -f "${REPO_DIR}/estates/${estate}/${estate}.yml" && ! -L "${REPO_DIR}/estates/${estate}/${estate}.yml" ]]; then want=engine; else want=settings; fi
-  helper_exists "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1 || rc=$?
-  t="$(mktemp)" || { warn "estate-declared note NOT written: no scratch file"; return 0; }
-  case "$rc" in
-    0)
-      if helper_get "$ESTATE_DECLARED_REMOTE" "$t" 2>/dev/null; then
-        have="$(_note_word "$t")"; have="${have:0:16}"; have="${have//[^a-z0-9]/?}"
-        if [[ $have == "$want" ]]; then log "estate-declared note already says ${have}, matching the verified version; left unchanged"
-        else
-          warn "estate-declared note says '${have}' but this verified version would write '${want}'. The note is NEVER overwritten, so it is LEFT UNCHANGED and this estate keeps behaving as '${have}'. If the note is wrong, the operator must look at it by hand."
-          milestone "WARNING: the estate-declared note disagrees with this verified version and was left unchanged"
-        fi
-      else
-        warn "estate-declared note exists but could not be read, so it was NOT compared and NOT overwritten; this estate builds fully tested versions only until it can be read"
-      fi ;;
-    1)
-      printf '%s\n' "$want" > "$t"
-      if helper_put "$t" "$ESTATE_DECLARED_REMOTE" >/dev/null 2>&1; then
-        say "recorded in this estate's seedbox folder that it is declared in: ${want} (estate-declared; written once, never overwritten)"
-        milestone "estate-declared note written: ${want}"
-      else
-        warn "could not write the estate-declared note (the build goes on); this estate builds fully tested versions only until a later gate-tagged build writes it"
-        milestone "WARNING: the estate-declared note could not be written"
-      fi ;;
-    *)  warn "could not establish whether the estate-declared note exists, so nothing was written (the build goes on)" ;;
-  esac
-  rm -f "$t"; return 0
+  local d="$1" allowed="$2" e="${estate:-}" msha lst
+  local -a G=(git -C "$d" -c core.fsmonitor=false -c core.hooksPath=/dev/null)
+  [[ $e =~ ^[a-z0-9][a-z0-9._-]*$ ]] || return 1
+  "${G[@]}" fetch --quiet --force origin "+refs/heads/main:refs/remotes/origin/main" >/dev/null 2>&1 || return 1
+  msha="$("${G[@]}" rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>/dev/null)" && [[ $msha =~ ^[0-9a-f]{40}$ ]] || return 1
+  _vbc_tag_ok "$d" "$allowed" gate "$msha" >/dev/null 2>&1 || return 1
+  lst="$("${G[@]}" ls-tree "$msha" -- "estates/${e}/${e}.yml" 2>/dev/null)" || return 1
+  [[ $lst =~ ^100(644|755)[[:space:]]blob[[:space:]][0-9a-f]{40}[[:space:]]"estates/${e}/${e}.yml"$ ]]
 }
 export GIT_NO_REPLACE_OBJECTS=1
 if ! _sig_why="$(verify_build_commit "$REPO_DIR")"; then
@@ -1777,7 +1781,6 @@ if [[ $_build_kind == candidate ]]; then
 else
   log "build commit $(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null) carries a release-signed gate tag — running from it"
 fi
-[[ $_build_kind == gate ]] && _pin_estate_declared
 PROVISIONER_BUILD_COMMIT="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
 export PROVISIONER_BUILD_COMMIT
 PROVISIONER_BUILD_TAG_KIND=gate; [[ $_build_kind == candidate ]] && PROVISIONER_BUILD_TAG_KIND=candidate
@@ -1829,7 +1832,7 @@ _compare_staged_to_checkout() {
   while read -r name sha; do
     [[ -n $name ]] || continue
     n_checked=$((n_checked + 1))
-    staged_verdict "$REPO_DIR" "$name" "$sha"; rc=$?
+    rc=0; staged_verdict "$REPO_DIR" "$name" "$sha" || rc=$?
     summary+=" ${name}=${STAGED_VERDICT}"
     if [[ $rc -eq 1 ]]; then
       n_drift=$((n_drift + 1))
@@ -1930,11 +1933,11 @@ ${drift_detail%$'\n'}"
       printf '%s\n' "  [R] re-stage the helper from this checkout and start over   (default)" >&2
       printf '%s\n' "  [c] continue with what already ran" >&2
       printf '%s\n' "  [n] stop" >&2
-      read -r -t "$ask_timeout" -p "choice [R/c/n]: " answer </dev/tty; read_rc=$?
+      read -r -t "$ask_timeout" -p "choice [R/c/n]: " answer </dev/tty || read_rc=$?
     else
       printf '%s\n' "  [C] continue with what already ran   (default)" >&2
       printf '%s\n' "  [n] stop" >&2
-      read -r -t "$ask_timeout" -p "continue anyway? [Y/n]: " answer </dev/tty; read_rc=$?
+      read -r -t "$ask_timeout" -p "continue anyway? [Y/n]: " answer </dev/tty || read_rc=$?
     fi
     if (( read_rc > 128 )); then
       printf '\n%s\n' "continuing (no answer in ${ask_timeout}s)" >&2

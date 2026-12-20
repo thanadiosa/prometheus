@@ -7,7 +7,8 @@ set -uo pipefail
 export LC_ALL=C
 for v in ${!RCLONE_*}; do unset "$v"; done
 
-MIRROR_URL="${ESTATE_MIRROR_URL:-https://raw.githubusercontent.com/thanadiosa/prometheus/main/estate}"
+PUBLIC_MIRROR_RAW_BASE="https://raw.githubusercontent.com/thanadiosa/prometheus/main"
+MIRROR_URL="${ESTATE_MIRROR_URL:-${PUBLIC_MIRROR_RAW_BASE}/estate}"
 CFG_DIR="${ESTATE_CONFIG_DIR:-$HOME/.config/estate}"
 
 die() { printf 'estate: %s\n' "$*" >&2; exit 2; }
@@ -332,11 +333,14 @@ mount_state_file() { printf '%s/mount.%s' "$CFG_DIR" "$1"; }
 mounted_at() { mount 2>/dev/null | grep -F " on ${1} " >/dev/null; }
 mount_abs() { case "$1" in /*) printf '%s' "${1%/}" ;; *) printf '%s/%s' "$(pwd)" "${1%/}" ;; esac; }
 
+SEEDBOX_CIPHERS=aes128-ctr
+SEEDBOX_MACS=hmac-sha2-256
+
 rclone_env() {
   (
     export "RCLONE_CONFIG_${SFTP_R}_TYPE=sftp" "RCLONE_CONFIG_${SFTP_R}_HOST=$host" "RCLONE_CONFIG_${SFTP_R}_USER=$user" \
            "RCLONE_CONFIG_${SFTP_R}_PORT=$port" "RCLONE_CONFIG_${SFTP_R}_KNOWN_HOSTS_FILE=$kh" \
-           "RCLONE_CONFIG_${SFTP_R}_CIPHERS=aes128-ctr" "RCLONE_CONFIG_${SFTP_R}_MACS=hmac-sha2-256" \
+           "RCLONE_CONFIG_${SFTP_R}_CIPHERS=${SEEDBOX_CIPHERS}" "RCLONE_CONFIG_${SFTP_R}_MACS=${SEEDBOX_MACS}" \
            "RCLONE_CONFIG_${SFTP_R}_SET_MODTIME=false" "RCLONE_CONFIG_${SFTP_R}_DISABLE_HASHCHECK=true"
     [ -z "$algs" ] || export "RCLONE_CONFIG_${SFTP_R}_HOST_KEY_ALGORITHMS=$algs"
     export "RCLONE_CONFIG_${SFTP_R}_PASS=$OB_PASS"
@@ -638,7 +642,7 @@ cmd_umount() {
   printf 'unmounted %s\n' "$dir"
 }
 
-MOVER_SHA256="035c4e2312c026924b20c9f5606f4e529a9a5cbad8d623e0eaaf953090fe49f5"
+MOVER_SHA256="5bcce49869c5c0034e208cb376bc66e3902415ce057c2bd185dd7990811a478c"
 MOVER_URL="${MIRROR_URL%/*}/dev-container-move.sh"
 
 sha256_of() {

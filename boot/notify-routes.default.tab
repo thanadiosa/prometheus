@@ -18,11 +18,19 @@ host.prep.done         yes  low       -      # the PVE host is prepped; baking t
 host.bake.done         yes  low       -      # the golden templates are ready; router next (ONE
 fleet.upgrade.report   yes  normal    -
 fleet.reboot.report    yes  normal    -
+fleet.reboot.unreadable yes normal    -
 router.update.rolledback yes high    -
 router.update.deadman    yes  high    -
 router.update.skipped    yes  normal  -
 power.failed           yes  high      -
 power.report           yes  normal    -
+jobserver.timers.released yes normal -   # a hold left by a build that never finished was lifted by the timer (#1852)
+jobserver.timers.off      yes high   -     # the job server's schedules are STILL off: no backup starts by itself (#1852)
+jobserver.timers.unknown  yes normal -     # the seedbox could not be read for an hour, so a hold was left alone (#1852)
+jobserver.timers.unheld   yes high   -     # the hold could not be recorded, so the schedules were switched ON for the build (#1852)
+jobserver.timers.stale    yes normal -   # a hold older than any build while a build still holds the lock (#1852)
+jobserver.timers.start    yes high   -     # a job put off by the hold could not be started once on release (#1852)
+jobserver.timers.*        no  normal -
 reboot.warning         yes  normal    -
 reboot.due             yes  normal    -
 host.diskmove.failed   yes  high      -      # the control node's disks were not moved to the encrypted storage (#1842)
@@ -30,6 +38,11 @@ host.diskmove.done     yes  normal    -      # ... they were moved, and the old 
 host.pool.critical     yes  high      -      # the VM disk pool is past its critical percentage (#1706)
 host.pool.warning      yes  normal    -      # ... past its warning percentage
 host.pool.recovered    yes  normal    -      # ... and back under it
+host.pool.unhealthy    yes  high      -      # a pool is not ONLINE (a disk offline/removed, DEGRADED, FAULTED...) or shows errors (#1989)
+host.pool.healthy      yes  normal    -      # ... and it is ONLINE again with no errors
+host.md.unhealthy      yes  high      -      # a software RAID (mdraid) array has a missing/failed disk, is rebuilding or inactive (#1989)
+host.md.healthy        yes  normal    -      # ... and it is clean again
+host.md.checking       yes  normal    -      # an array is re-checking itself after an unclean stop (no fault): its end is not told
 host.disk.locked       yes  high      -      # the box's disks are locked: the machines are OFF (#1609)
 host.disk.unlocked     yes  normal    -
 host.disk.stuck        yes  high      -      # the box or a machine has been waiting on its disk for minutes (#1783)
