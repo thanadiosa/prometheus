@@ -2,7 +2,7 @@
 _et="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../bootstrap/err-trap.sh"
 [[ -r $_et ]] && . "$_et"; declare -F err_trap_install >/dev/null && err_trap_install; unset _et
 
-ESTATE_REV=2026113001
+ESTATE_REV=2026122101
 set -uo pipefail
 export LC_ALL=C
 for v in ${!RCLONE_*}; do unset "$v"; done
@@ -15,7 +15,7 @@ die() { printf 'estate: %s\n' "$*" >&2; exit 2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  printf '%s\n' 'usage: estate init <zone>' '       estate <name> status' '       estate <name> mount [dir] [--rw]' '       estate <name> umount' '       estate <name> fetch <container> [dest]' '       estate <name> push <container> [src]' '       estate <name> build [--go|--follow]' '       estate version' >&2
+  printf '%s\n' 'usage: estate init <zone>' '       estate <name> status' '       estate <name> mount [dir] [--rw]' '       estate <name> umount' '       estate <name> key [--new]' '       estate <name> keyring [--jenkins]' '       estate <name> fetch <container> [dest]' '       estate <name> push <container> [src]' '       estate <name> build [--go|--follow]' '       estate version' >&2
   exit 2
 }
 
@@ -82,11 +82,73 @@ dns_a() {
 }
 
 keyring_get() {
-  if have secret-tool; then secret-tool lookup service estate account "$1" 2>/dev/null | grep .
-  elif have security; then security find-generic-password -s estate -a "$1" -w 2>/dev/null | grep .
+  local out rc
+  if have secret-tool; then
+    out="$(secret-tool lookup service estate account "$1" 2>&1)"; rc=$?
+    if [ "$rc" != 0 ]; then [ -z "$out" ] && return 1; return 4; fi
+  elif have security; then
+    out="$(security find-generic-password -s estate -a "$1" -w 2>/dev/null)"; rc=$?
+    case "$rc" in 0) ;; 44) return 1 ;; *) return 4 ;; esac
+  else return 2
+  fi
+  printf '%s\n' "$out" | grep .
+}
+
+keyring_put() {
+  local v
+  if have secret-tool; then secret-tool store --label estate service estate account "$1" 2>/dev/null
+  elif have security; then
+    IFS= read -r v || [ -n "$v" ] || return 1
+    v="${v//\\/\\\\}"; v="${v//\"/\\\"}"
+    printf 'add-generic-password -U -s estate -a "%s" -w "%s"\n' "$1" "$v" | security -i >/dev/null 2>&1; v=""
   else return 2
   fi
 }
+
+keyring_store() {
+  local v got
+  IFS= read -r v || [ -n "$v" ] || return 1
+  printf '%s' "$v" | keyring_put "$1" || { v=""; return 1; }
+  got="$(keyring_get "$1")"
+  [ "$got" = "$v" ] || { v=""; got=""; return 1; }
+  v=""; got=""
+}
+
+keyring_clear() {
+  if have secret-tool; then secret-tool clear service estate account "$1" >/dev/null 2>&1
+  elif have security; then security delete-generic-password -s estate -a "$1" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+keyring_probe() {
+  local rc=0
+  printf 'probe-%s-%s' "$$" "$RANDOM" | keyring_store "estate-probe" || rc=1
+  keyring_clear "estate-probe"
+  return "$rc"
+}
+
+confirm_yes() {
+  local ans=""
+  printf '%s Type yes to go on: ' "$1" >&2
+  IFS= read -r ans || :
+  printf '\n' >&2
+  [ "$ans" = yes ]
+}
+
+key_pub() {
+  local pub td
+  pub="$(printf '%s' "$1" | b64d | ssh-keygen -y -P '' -f /dev/stdin 2>/dev/null | sed -n 1p)"
+  if [ -z "$pub" ]; then
+    td="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/estate-key.XXXXXX")" || return 1
+    ( umask 077; printf '%s' "$1" | b64d > "$td/k" )
+    pub="$(ssh-keygen -y -P '' -f "$td/k" 2>/dev/null </dev/null | sed -n 1p)"
+    rm -rf "$td"
+  fi
+  printf '%s\n' "$pub"
+}
+
+b64d() { base64 -d 2>/dev/null || base64 -D 2>/dev/null; }
 
 cfg_word() {
   [ -f "${HOME}/.ssh/config" ] || return 1
@@ -336,6 +398,8 @@ mount_abs() { case "$1" in /*) printf '%s' "${1%/}" ;; *) printf '%s/%s' "$(pwd)
 SEEDBOX_CIPHERS=aes128-ctr
 SEEDBOX_MACS=hmac-sha2-256
 
+unset KEY_PEM
+KEY_PEM=""
 rclone_env() {
   (
     export "RCLONE_CONFIG_${SFTP_R}_TYPE=sftp" "RCLONE_CONFIG_${SFTP_R}_HOST=$host" "RCLONE_CONFIG_${SFTP_R}_USER=$user" \
@@ -343,7 +407,8 @@ rclone_env() {
            "RCLONE_CONFIG_${SFTP_R}_CIPHERS=${SEEDBOX_CIPHERS}" "RCLONE_CONFIG_${SFTP_R}_MACS=${SEEDBOX_MACS}" \
            "RCLONE_CONFIG_${SFTP_R}_SET_MODTIME=false" "RCLONE_CONFIG_${SFTP_R}_DISABLE_HASHCHECK=true"
     [ -z "$algs" ] || export "RCLONE_CONFIG_${SFTP_R}_HOST_KEY_ALGORITHMS=$algs"
-    export "RCLONE_CONFIG_${SFTP_R}_PASS=$OB_PASS"
+    if [ -n "$KEY_PEM" ]; then export "RCLONE_CONFIG_${SFTP_R}_KEY_PEM=$KEY_PEM" "RCLONE_CONFIG_${SFTP_R}_KEY_USE_AGENT=false"
+    else export "RCLONE_CONFIG_${SFTP_R}_PASS=$OB_PASS"; fi
     if [ "$crypt" = 1 ]; then
       export "RCLONE_CONFIG_${CRYPT_R}_TYPE=crypt" "RCLONE_CONFIG_${CRYPT_R}_REMOTE=${SFTP_R}:${rdir}" \
              "RCLONE_CONFIG_${CRYPT_R}_FILENAME_ENCRYPTION=standard" "RCLONE_CONFIG_${CRYPT_R}_DIRECTORY_NAME_ENCRYPTION=true" \
@@ -497,7 +562,7 @@ vault_login() {
 
 cmd_mount() {
   local name="$1"; shift
-  local dir="" rw=0 a txt kv user="" port="" rdir="" crypt=0 host spec kh algs="" t login lpw="" luser key fpw="" fsalt="" rc ml top rec vpw
+  local dir="" rw=0 a txt kv user="" port="" rdir="" crypt=0 host spec kh algs="" t login lpw="" luser key fpw="" fsalt="" rc ml top rec vpw kp
   for a in "$@"; do
     case "$a" in
       --rw) rw=1 ;;
@@ -560,21 +625,25 @@ cmd_mount() {
   done < <(ssh-keygen -F "$spec" -f "$kh" 2>/dev/null | awk '$1 !~ /^[#@]/ {print $2}')
 
   vpw="$(keyring_get "${name}-vault")"; rc=$?
+  [ "$rc" != 4 ] || die "the keyring could not be read (is it locked, or was its dialog dismissed?); nothing was sent"
   if [ "$rc" = 0 ]; then
     keyring_pw_ok "$vpw" || { vpw=""; die "keyring entry ${name}-vault is not a single-line password"; }
     vault_login "$name" "$vpw" "$crypt"; vpw=""
     if [ -z "$lpw" ]; then
-      login="$(keyring_get "${name}-helper")"; rc=$?
+      kp="$(keyring_get "${name}-helper-key")"; rc=$?
       case "$rc" in
         0) ;;
-        2) die "no keyring tool (secret-tool or macOS security): the seedbox login lives in the keyring entry ${name}-helper" ;;
-        *) die "the vault holds no seedbox password (this estate signs in to its seedbox with a key only), and there is no keyring entry ${name}-helper (the seedbox login, user:password); store it as the handbook page says. Nothing was sent" ;;
+        4) die "the keyring could not be read (is it locked, or was its dialog dismissed?); nothing was sent" ;;
+        2) die "no keyring tool (secret-tool or macOS security): the laptop's seedbox key lives in the keyring entry ${name}-helper-key" ;;
+        *) die "this estate signs in to its seedbox with a key only, and this laptop has no key yet (no keyring entry ${name}-helper-key). Make it once with: estate ${name} key, and have its public half authorised on the seedbox account. Nothing was sent" ;;
       esac
-      keyring_value_ok "$login" || { login=""; die "keyring entry ${name}-helper is not a single user:password line"; }
-      luser="${login%%:*}"; lpw="${login#*:}"; login=""
-      [ "$luser" = "$user" ] || { lpw=""; die "keyring entry ${name}-helper is for the account '${luser}', but the DNS record ${rec} names '${user}'; nothing was sent"; }
-      [ -n "$lpw" ] || die "keyring entry ${name}-helper has an empty password; nothing was sent"
-      printf 'note: %s signs in to its seedbox with a key only, so the seedbox login comes from the keyring entry %s-helper and the folder key from %s-vault\n' "$name" "$name" "$name" >&2
+      KEY_PEM="$(printf '%s' "$kp" | b64d)"; kp=""
+      case "$KEY_PEM" in
+        "-----BEGIN OPENSSH PRIVATE KEY-----"*"-----END OPENSSH PRIVATE KEY-----"*) ;;
+        *) KEY_PEM=""; die "the keyring entry ${name}-helper-key does not hold a key made by estate ${name} key (make a new one: estate ${name} key --new); nothing was sent" ;;
+      esac
+      KEY_PEM="$(printf '%s\n' "$KEY_PEM" | awk 'BEGIN { ORS = "\\n" } { print }')"
+      printf 'note: %s signs in to its seedbox with a key only, so this laptop signs in with its own key (keyring entry %s-helper-key) and the folder key comes from %s-vault; no password is sent\n' "$name" "$name" "$name" >&2
       if keyring_get "${name}-folder-key" >/dev/null 2>&1; then
         printf 'note: the keyring entry %s-folder-key is no longer read; you can remove it (%s-vault is used)\n' "$name" "$name" >&2
       fi
@@ -587,7 +656,7 @@ cmd_mount() {
     case "$rc" in
       0) ;;
       2) die "no keyring tool (secret-tool or macOS security): the vault password lives in the keyring entry ${name}-vault" ;;
-      *) die "no keyring entry ${name}-vault (the estate's vault password); see the handbook page for how to store it" ;;
+      *) die "no keyring entry ${name}-vault (the estate's vault password); store it with: estate ${name} keyring" ;;
     esac
     keyring_value_ok "$login" || die "keyring entry ${name}-helper is not a single user:password line"
     luser="${login%%:*}"; lpw="${login#*:}"; login=""
@@ -609,8 +678,11 @@ cmd_mount() {
   mkdir -p "$dir" || die "cannot create ${dir}"
   [ -z "$(ls -A "$dir" 2>/dev/null)" ] || die "${dir} is not empty - pick an empty folder: estate ${name} mount <dir>"
 
-  OB_PASS="$(printf '%s' "$lpw" | rclone obscure - 2>/dev/null)"; lpw=""
-  [ -n "$OB_PASS" ] || die "rclone could not prepare the login"
+  OB_PASS=""
+  if [ -z "$KEY_PEM" ]; then
+    OB_PASS="$(printf '%s' "$lpw" | rclone obscure - 2>/dev/null)"; lpw=""
+    [ -n "$OB_PASS" ] || die "rclone could not prepare the login"
+  fi
   OB_KEY=""; OB_SALT=""
   if [ "$crypt" = 1 ]; then
     OB_KEY="$(printf '%s' "$fpw" | rclone obscure - 2>/dev/null)"; OB_SALT="$(printf '%s' "$fsalt" | rclone obscure - 2>/dev/null)"; fpw=""; fsalt=""
@@ -618,15 +690,95 @@ cmd_mount() {
   fi
   top="${SFTP_R}:${rdir}"; [ "$crypt" = 0 ] || top="${CRYPT_R}:"
   ml="$(rclone_env lsf --max-depth 1 "$top" 2>/dev/null)" \
-    || die "rclone could not list the seedbox folder (login, host key or port refused); nothing was mounted"
+    || { [ -z "$KEY_PEM" ] || printf 'estate: the seedbox may not have this laptop'"'"'s key authorised yet; its public half: estate %s key\n' "$name" >&2
+         die "rclone could not list the seedbox folder (login, host key or port refused); nothing was mounted"; }
   [ -n "$ml" ] || die "the seedbox folder listed as empty: with an encrypted folder that means the wrong folder key (the vault password, or the old keyring entry ${name}-folder-key); nothing was mounted"
   if [ "$rw" = 0 ]; then rclone_env mount "$top" "$dir" --daemon --read-only --no-modtime || die "rclone could not mount the folder"
   else rclone_env mount "$top" "$dir" --daemon --no-modtime || die "rclone could not mount the folder"; fi
-  OB_PASS=""; OB_KEY=""; OB_SALT=""
+  OB_PASS=""; OB_KEY=""; OB_SALT=""; KEY_PEM=""
   mounted_at "$dir" || die "rclone returned but nothing is mounted at ${dir}"
   ( umask 077; mkdir -p "$CFG_DIR" && printf '%s\n' "$dir" > "$(mount_state_file "$name")" )
   if [ "$rw" = 1 ]; then printf 'mounted %s at %s (read-write; undo with: estate %s umount)\n' "$name" "$dir" "$name"
   else printf 'mounted %s at %s (read-only; undo with: estate %s umount)\n' "$name" "$dir" "$name"; fi
+}
+
+ASK_VAL=""
+ask_secret() {
+  local v=""
+  printf '%s' "$1" >&2
+  IFS= read -rs v || :
+  printf '\n' >&2
+  ASK_VAL="$v"
+}
+
+cmd_keyring() {
+  local name="$1"; shift
+  local kind=vault a entry what v c tries=0 have_old rc
+  for a in "$@"; do
+    case "$a" in --jenkins) kind=jenkins ;; *) die "unknown argument '$a' (keyring takes only --jenkins)" ;; esac
+  done
+  have secret-tool || have security || die "no keyring tool (secret-tool or macOS security) to store the entry in"
+  if [ "$kind" = jenkins ]; then entry="${name}-jenkins"; what="${name} job server login (user:token)"
+  else entry="${name}-vault"; what="${name} vault password"; fi
+  have_old=0; keyring_get "$entry" >/dev/null 2>&1; rc=$?
+  [ "$rc" != 4 ] || die "the keyring could not be read (is it locked, or was its dialog dismissed?); nothing was stored"
+  keyring_probe || die "the keyring could not be read (is it locked, or was its dialog dismissed?); nothing was stored"
+  [ "$rc" != 0 ] || have_old=1
+  if [ "$kind" = vault ]; then
+    printf 'This is the estate'"'"'s vault password; the folder key and any seedbox password are worked out from it. A key-only seedbox needs the laptop'"'"'s own key as well: estate %s key\n' "$name" >&2
+  fi
+  while :; do
+    ask_secret "${what}: "; v="$ASK_VAL"
+    if [ "$kind" = jenkins ]; then
+      if keyring_value_ok "$v"; then break; fi
+      v=""; printf 'estate: that is not one line user:token (a user, a colon, a token). Try again.\n' >&2
+    else
+      if keyring_pw_ok "$v"; then break; fi
+      v=""; printf 'estate: the password is empty or not one line. Try again.\n' >&2
+    fi
+    tries=$((tries+1)); [ "$tries" -lt 3 ] || die "three tries without a usable value; nothing was stored"
+  done
+  ask_secret "confirm: "; c="$ASK_VAL"
+  if [ "$v" != "$c" ]; then v=""; c=""; die "the two entries differ; nothing was stored"; fi
+  c=""
+  if [ "$have_old" = 1 ] && ! confirm_yes "The keyring entry ${entry} exists and would be replaced."; then v=""; die "not confirmed; the entry ${entry} is as it was"; fi
+  printf '%s' "$v" | keyring_store "$entry" || { v=""; die "the keyring did not keep the entry ${entry} (read back differently); it may be unchanged or empty, check it"; }
+  v=""
+  printf 'stored the keyring entry %s\n' "$entry"
+}
+
+cmd_key() {
+  local name="$1"; shift
+  local new=0 a td="" cur rc pub
+  for a in "$@"; do
+    case "$a" in --new) new=1 ;; *) die "unknown argument '$a' (key takes only --new)" ;; esac
+  done
+  have ssh-keygen || die "ssh-keygen is not installed (it comes with ssh)"
+  have base64 || die "base64 is not installed"
+  cur="$(keyring_get "${name}-helper-key")"; rc=$?
+  [ "$rc" != 2 ] || die "no keyring tool (secret-tool or macOS security): the laptop's seedbox key lives in the keyring entry ${name}-helper-key"
+  [ "$rc" != 4 ] || die "the keyring could not be read (is it locked, or was its dialog dismissed?); the laptop key was not touched"
+  keyring_probe || die "the keyring could not be read (is it locked, or was its dialog dismissed?); the laptop key was not touched"
+  td="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/estate-key.XXXXXX")" || die "no private temporary folder for the key"
+  trap 'rm -rf "$td"' EXIT
+  if [ "$rc" = 0 ] && [ "$new" = 0 ]; then
+    pub="$(key_pub "$cur")"; cur=""
+    [ -n "$pub" ] || die "the keyring entry ${name}-helper-key does not hold a key ssh-keygen can read (the keyring itself answered); if you mean to replace it: estate ${name} key --new"
+    printf 'this laptop already has its seedbox key (keyring entry %s-helper-key). Its public half:\n%s\n' "$name" "$pub"
+  else
+    if [ "$rc" = 0 ]; then
+      pub="$(key_pub "$cur")"; cur=""
+      printf 'This laptop already has a seedbox key; its public half:\n%s\n' "${pub:-(the entry holds no usable key)}" >&2
+      confirm_yes "A new key replaces it, and the old one stops working here." || die "not confirmed; the old key is kept"
+    fi
+    cur=""
+    ssh-keygen -q -t ed25519 -N '' -C "estate-laptop-${name}" -f "$td/k" </dev/null >/dev/null 2>&1 || die "ssh-keygen could not make a key"
+    pub="$(sed -n 1p "$td/k.pub")"
+    base64 < "$td/k" | tr -d '\n' | keyring_store "${name}-helper-key" || die "the key could not be kept in the keyring (entry ${name}-helper-key, read back differently); the old entry, if any, may be unchanged"
+    printf 'made this laptop'"'"'s seedbox key; its private half is in the keyring entry %s-helper-key (the private temporary file it was made in is removed). Its public half:\n%s\n' "$name" "$pub"
+  fi
+  rm -rf "$td"; trap - EXIT
+  printf 'Declare this public line in the estate'"'"'s settings (seedbox_authorized_keys: a name and this line); the next build authorises it on the seedbox account and removes it when the declaration goes.\n'
 }
 
 cmd_umount() {
@@ -642,7 +794,7 @@ cmd_umount() {
   printf 'unmounted %s\n' "$dir"
 }
 
-MOVER_SHA256="5bcce49869c5c0034e208cb376bc66e3902415ce057c2bd185dd7990811a478c"
+MOVER_SHA256="d6a4f15077d2176e12bfc139c03efecdc36b1309678c7258c2408e87c78b3f4c"
 MOVER_URL="${MIRROR_URL%/*}/dev-container-move.sh"
 
 sha256_of() {
@@ -835,6 +987,8 @@ case "$1" in
       status) cmd_status "$name" ;;
       mount) shift 2; cmd_mount "$name" "$@" ;;
       umount) cmd_umount "$name" ;;
+      key) shift 2; cmd_key "$name" "$@" ;;
+      keyring) shift 2; cmd_keyring "$name" "$@" ;;
       fetch) shift 2; cmd_fetch "$name" "$@" ;;
       push) shift 2; cmd_push "$name" "$@" ;;
       build) shift 2; cmd_build "$name" "$@" ;;

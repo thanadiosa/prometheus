@@ -81,6 +81,28 @@ if [[ -n $PROVISIONER_RESTORE_LEGACY_AGAIN && $PROVISIONER_RESTORE_LEGACY_AGAIN 
 fi
 [[ -n $PROVISIONER_RESTORE_LEGACY_AGAIN ]] && log "this run was asked to migrate again from the old system: ${PROVISIONER_RESTORE_LEGACY_AGAIN}"
 
+MASTER_OK_FILE="${STATE_DIR}/vault-master-ok"
+if [[ ${PROVISIONER_VAULT_MASTER_OK:-} != 1 && -f $MASTER_OK_FILE ]]; then
+  [[ "$(head -n 1 "$MASTER_OK_FILE" | tr -d '[:space:]')" == 1 ]] && PROVISIONER_VAULT_MASTER_OK=1
+fi
+[[ ${PROVISIONER_VAULT_MASTER_OK:-} == 1 ]] || unset PROVISIONER_VAULT_MASTER_OK
+[[ ${PROVISIONER_VAULT_MASTER_OK:-} == 1 ]] && log "the vault key staged on the helper was declared to be the password itself (PROVISIONER_VAULT_MASTER_OK=1)"
+LOCK_DIFF_FILE="${STATE_DIR}/lock-diff-ok"
+if [[ ${PROVISIONER_LOCK_DIFF_OK:-} != 1 && -f $LOCK_DIFF_FILE ]]; then
+  [[ "$(head -n 1 "$LOCK_DIFF_FILE" | tr -d '[:space:]')" == 1 ]] && PROVISIONER_LOCK_DIFF_OK=1
+fi
+[[ ${PROVISIONER_LOCK_DIFF_OK:-} == 1 ]] || unset PROVISIONER_LOCK_DIFF_OK
+[[ ${PROVISIONER_LOCK_DIFF_OK:-} == 1 ]] && log "this run accepts a difference from its version's lock (PROVISIONER_LOCK_DIFF_OK=1)"
+
+ESTATES_COMMIT_FILE="${STATE_DIR}/estates-commit"
+if [[ -z ${PROVISIONER_ESTATES_COMMIT:-} && -f $ESTATES_COMMIT_FILE ]]; then
+  _ec="$(head -n 1 "$ESTATES_COMMIT_FILE" | tr -d '[:space:]')"
+  [[ $_ec =~ ^[0-9a-f]{40}$ ]] && PROVISIONER_ESTATES_COMMIT="$_ec"
+  unset _ec
+fi
+[[ ${PROVISIONER_ESTATES_COMMIT:-} =~ ^[0-9a-f]{40}$ ]] || unset PROVISIONER_ESTATES_COMMIT
+[[ -n ${PROVISIONER_ESTATES_COMMIT:-} ]] && log "this build is held to estate settings commit ${PROVISIONER_ESTATES_COMMIT} (PROVISIONER_ESTATES_COMMIT)"
+
 CLEAR_POOL_FILE="${STATE_DIR}/clear-old-pool"
 PROVISIONER_CLEAR_OLD_POOL="${PROVISIONER_CLEAR_OLD_POOL:-}"
 if [[ -z $PROVISIONER_CLEAR_OLD_POOL && -f $CLEAR_POOL_FILE ]]; then
@@ -370,10 +392,15 @@ _vbc_tag_ok() {
 }
 
 _vbc_judge() {
-  local d="$1" allowed="$2" sha kind why ok="" reasons="" rr lv st ignf
+  local d="$1" allowed="$2" want="${3:-}" sha kind why ok="" reasons="" rr lv st ignf
   local -a G=(git -C "$d" -c core.fsmonitor=false -c core.hooksPath=/dev/null)
-  sha="$("${G[@]}" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" && [[ $sha =~ ^[0-9a-f]{40}$ ]] \
-    || { echo "the checkout has no readable commit"; return 1; }
+  if [[ -n $want ]]; then
+    [[ $want =~ ^[0-9a-f]{40}$ ]] && "${G[@]}" cat-file -e "${want}^{commit}" 2>/dev/null && sha="$want" \
+      || { echo "the commit to be judged (${want:0:40}) is not a full commit id that this clone holds"; return 1; }
+  else
+    sha="$("${G[@]}" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" && [[ $sha =~ ^[0-9a-f]{40}$ ]] \
+      || { echo "the checkout has no readable commit"; return 1; }
+  fi
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
       if [[ $kind == candidate ]] && ! _vbc_candidates_allowed "$d" "$allowed"; then
@@ -384,6 +411,7 @@ _vbc_judge() {
     reasons+="${reasons:+; }${why}"
   done
   [[ -n $ok ]] || { echo "$reasons"; return 1; }
+  [[ -z $want ]] || { echo "$ok"; return 0; }
   rr="$("${G[@]}" for-each-ref refs/replace 2>/dev/null)" || { echo "git could not list the replace refs of ${d}, so the checkout cannot be judged"; return 1; }
   [[ -z $rr ]] \
     || { echo "the checkout carries replace refs, which can swap what git shows for what is signed"; return 1; }
@@ -406,7 +434,7 @@ _vbc_judge() {
 }
 
 verify_build_commit() {
-  local d="$1" scratch allowed line n=0 rc gmaj gmin
+  local d="$1" want="${2:-}" scratch allowed line n=0 rc gmaj gmin
   export GIT_NO_REPLACE_OBJECTS=1
   unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_DIR GIT_WORK_TREE
   command -v ssh-keygen >/dev/null 2>&1 || { echo "ssh-keygen is not installed, so no signature can be checked"; return 1; }
@@ -435,7 +463,7 @@ verify_build_commit() {
   done <<< "${HOOK_CANDIDATE_SIGNERS:-}"
   cat "$allowed" "${scratch}/allowed-candidate-only" > "${scratch}/allowed-candidate"
   if (( n == 0 )); then echo "this hook carries no release keys"; rc=1
-  else rc=0; _vbc_judge "$d" "$allowed" || rc=$?; fi
+  else rc=0; _vbc_judge "$d" "$allowed" "$want" || rc=$?; fi
   rm -rf "$scratch"
   return $rc
 }
@@ -469,12 +497,16 @@ export PROVISIONER_REPO_DIR="$REPO_DIR"
 export PROVISIONER_REPO_COMMIT="$REPO_COMMIT"
 export PROVISIONER_VERSION
 export PROVISIONER_RESTORE_LEGACY_AGAIN
+[[ ${PROVISIONER_LOCK_DIFF_OK:-} == 1 ]] && export PROVISIONER_LOCK_DIFF_OK
+[[ -n ${PROVISIONER_ESTATES_COMMIT:-} ]] && export PROVISIONER_ESTATES_COMMIT
 export PROVISIONER_CLEAR_OLD_POOL
+[[ ${PROVISIONER_VAULT_MASTER_OK:-} == 1 ]] && export PROVISIONER_VAULT_MASTER_OK
 export PROVISIONER_REMOTE_DIR="$REMOTE_DIR"
 export PROVISIONER_HELPER="$helper"
 [[ -n $estate ]] && export PROVISIONER_ESTATE="$estate"
 
 rm -f "$LEGACY_AGAIN_FILE"
+rm -f "$LOCK_DIFF_FILE"
 rm -f "$CLEAR_POOL_FILE"
 log "handing off to the checkout's control-init: ${CONTROL_INIT}"
 exec /bin/bash "$CONTROL_INIT"

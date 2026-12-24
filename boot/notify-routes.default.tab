@@ -21,7 +21,11 @@ fleet.reboot.report    yes  normal    -
 fleet.reboot.unreadable yes normal    -
 router.update.rolledback yes high    -
 router.update.deadman    yes  high    -
-router.update.skipped    yes  normal  -
+router.update.skipped    no   normal  -
+router.update.stalled    yes  normal  -
+control.update.undone    yes  high    -
+control.update.stuck     yes  high    -
+control.update.skipped   yes  normal  -
 power.failed           yes  high      -
 power.report           yes  normal    -
 jobserver.timers.released yes normal -   # a hold left by a build that never finished was lifted by the timer (#1852)
@@ -31,6 +35,13 @@ jobserver.timers.unheld   yes high   -     # the hold could not be recorded, so 
 jobserver.timers.stale    yes normal -   # a hold older than any build while a build still holds the lock (#1852)
 jobserver.timers.start    yes high   -     # a job put off by the hold could not be started once on release (#1852)
 jobserver.timers.*        no  normal -
+jobserver.worker.space       yes high   -   # a job server worker was set aside for lack of disk space and there is still too little (#2140)
+jobserver.worker.lost        yes high   -   # a job server worker is not connected and connecting it again did not help (#2140)
+jobserver.worker.stuck       yes high   -   # the space is enough again but switching the worker back on did not work (#2140)
+jobserver.worker.unreachable yes high   -   # the job server does not answer the worker check (#2140)
+jobserver.worker.aside       yes normal -   # a job server worker was switched off by a person or for an unknown reason (#2140)
+jobserver.worker.back        yes normal -   # a worker is available again (#2140)
+jobserver.worker.*           no  normal -
 reboot.warning         yes  normal    -
 reboot.due             yes  normal    -
 host.diskmove.failed   yes  high      -      # the control node's disks were not moved to the encrypted storage (#1842)
@@ -40,6 +51,7 @@ host.pool.warning      yes  normal    -      # ... past its warning percentage
 host.pool.recovered    yes  normal    -      # ... and back under it
 host.pool.unhealthy    yes  high      -      # a pool is not ONLINE (a disk offline/removed, DEGRADED, FAULTED...) or shows errors (#1989)
 host.pool.healthy      yes  normal    -      # ... and it is ONLINE again with no errors
+host.trim.failed       yes  high      -      # the nightly trim of the VM disk pool failed (#2066)
 host.md.unhealthy      yes  high      -      # a software RAID (mdraid) array has a missing/failed disk, is rebuilding or inactive (#1989)
 host.md.healthy        yes  normal    -      # ... and it is clean again
 host.md.checking       yes  normal    -      # an array is re-checking itself after an unclean stop (no fault): its end is not told
@@ -96,6 +108,8 @@ player.mount.failed          no   high      -
 player.mount.recovered       no   normal    -
 player.mount.watch_blind     no   high      -
 player.mount.watch_seen      no   normal    -
+player.hold.expired          yes  normal    -
+player.hold.expiry_failed    yes  high      -
 maintenance.jenkins.updated     yes  low       -
 maintenance.machine.upgrade_broken yes  high      -
 maintenance.machine.upgrade_failed yes  normal    -
@@ -107,9 +121,11 @@ approval.granted         yes  high      -
 security.anomaly.found yes  high      -
 job.failed             yes  high      -
 job.skipped            yes  normal    -
+job.stalled            yes  normal    -
 tests.gate.first_red   no   high      -
 tests.nightly.red      no   high      -
 tests.weekly.red       no   high      -
 backup.repo.damaged    no   normal    -
+backup.copy.partial    no   normal    -
 secret.guard.leak      yes  high      -
 *                      no   normal    -

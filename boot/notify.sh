@@ -233,11 +233,16 @@ _nosend_tag=""
 _base="event=${EVENT} glob=${R_GLOB} estate=${NOTIFY_ESTATE:-unset}${_nosend_tag}${SAFE_DETAIL:+ detail=\"${SAFE_DETAIL}\"}"
 
 _quiet_on() {
-  local qf="${NOTIFY_DIR}/quiet" exp="" now
+  local qf="${NOTIFY_DIR}/quiet" exp="" lab="" now
   [[ -r $qf ]] || return 1
-  read -r exp _ < "$qf" 2>/dev/null || true
+  read -r exp lab < "$qf" 2>/dev/null || true
   [[ $exp =~ ^[0-9]{1,12}$ ]] || return 1
   printf -v now '%(%s)T' -1
+  case "$lab" in
+    hand*)           (( exp > now + 14400 )) && return 1 ;;
+    decommission-*)  (( exp > now + 43200 )) && return 1 ;;
+    *) return 1 ;;
+  esac
   (( exp > now ))
 }
 if [[ $EVENT != decommission.verdict.* ]] && _quiet_on; then

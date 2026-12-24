@@ -3,7 +3,7 @@ set -uo pipefail
 
 set -E; exec {_et_fd}>&2 || _et_fd=2
 trap 'case "${BASH_COMMAND%%[=[:space:]]*}" in "["|"[["|test|"((") ;; *) printf "WARN  %s:%s: unchecked command failed (exit %s), carrying on: %s (arguments not shown)\n" "${0##*/}" "$LINENO" "$?" "${BASH_COMMAND%%[=[:space:]]*}" >&"$_et_fd" ;; esac' ERR
-reset
+if [[ -t 1 ]]; then reset || true; fi
 
 _RD="${PROVISIONER_REMOTE_DIR:-}"
 _RD_FROM_ENV=0
@@ -61,6 +61,28 @@ say()  { printf '\n[hook] %s\n' "$*" >&2; _hook_log_file "[hook] $*"; return 0; 
 warn() { printf '\n[hook] WARNING: %s\n' "$*" >&2; _hook_log_file "[hook] WARNING: $*"; return 0; }
 die()  { printf '\n[hook] ERROR: %s\n' "$*" >&2; _hook_log_file "[hook] ERROR: $*"; exit 1; }
 
+hook_err_notices_to_log() {
+  local fd
+  [[ -n ${HOOK_LOG:-} ]] || return 0
+  _hook_log_file "[hook] unchecked-command notices (WARN <file>:<line>) are recorded below, not on the console" || return 0
+  { exec {fd}>>"$HOOK_LOG"; } 2>/dev/null || return 0
+  _et_fd="$fd"
+  return 0
+}
+[[ $HOOK_VERBOSE == 1 ]] || hook_err_notices_to_log
+
+HOOK_WORK=""
+hook_work_clean() { [[ -n $HOOK_WORK ]] && rm -rf -- "$HOOK_WORK"; trap - EXIT; return 0; }
+hook_work_parent() {
+  local p=/run
+  if [[ -d $p && ! -L $p && -w $p && "$(stat -c %u -- "$p" 2>/dev/null)" == 0 ]]; then printf '%s' "$p"; else printf '%s' /tmp; fi
+}
+HOOK_WORK_PARENT="$(hook_work_parent)"
+HOOK_WORK="$(umask 077; mktemp -d "${HOOK_WORK_PARENT}/.prov-hookwork.XXXXXX")" \
+  || die "cannot make a private work folder for the hook in ${HOOK_WORK_PARENT} (full or read-only filesystem?). Nothing has been changed."
+chmod 700 "$HOOK_WORK" 2>/dev/null
+trap 'hook_work_clean' EXIT
+
 HOOK_LAP_STAMP="${PROVISIONER_NEEDLE_LAP_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
 export PROVISIONER_NEEDLE_LAP_STAMP="$HOOK_LAP_STAMP"
 if [[ -z ${HOOK_LOG:-} ]]; then
@@ -106,7 +128,7 @@ parse_helper_target() {
 }
 
 
-helper=""; helper_server=""; port=""; helper_src=""; port_src=""
+helper=""; helper_server=""; port=""; helper_src=""; port_src=""; bare_user=""
 helper_env_used=0; helper_cache_used=0; port_env_used=0; port_cache_used=0
 helper_ok=0
 embedded_port=""; embedded_rd=""
@@ -132,6 +154,50 @@ hook_first_contact() {
     fi
   done
   return 1
+}
+hook_dns_txt_signed() {
+  local name="$1" out secs="${2:-20}"
+  local filt='s/^[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+TXT[[:space:]]+//p'
+  command -v delv >/dev/null 2>&1 || return 0
+  out="$(timeout "$secs" delv -t TXT "$name" 2>/dev/null)"
+  if grep -qx '; fully validated' <<<"$out"; then
+    sed -n -E "$filt" <<<"$out" | tr -d '"'
+  fi
+  return 0
+}
+HOOK_DELV_TRIED=0; HOOK_DELV_INSTALL_OK=0; HOOK_DELV_INSTALLED=0
+hook_ensure_delv() {
+  command -v delv >/dev/null 2>&1 && return 0
+  [[ $HOOK_DELV_INSTALL_OK == 1 && $HOOK_DELV_TRIED == 0 ]] || return 1
+  HOOK_DELV_TRIED=1
+  [[ ${PROVISIONER_HOOK_NO_DNS_TOOL_INSTALL:-} == 1 ]] && return 1
+  [[ $(id -u) == 0 && -d /etc/pve ]] && command -v apt-get >/dev/null 2>&1 || return 1
+  local out l; out="$(umask 077; mktemp 2>/dev/null)" || return 1
+  log "installing the signed-lookup tool (bind9-dnsutils) so the helper's published identity can be read without typing it"
+  HOOK_DELV_INSTALLED=1
+  DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >"$out" 2>&1 \
+    || { DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o DPkg::Lock::Timeout=60 update -qq >>"$out" 2>&1
+         DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >>"$out" 2>&1; } || true
+  while IFS= read -r l; do _hook_log_file "[apt] $l" || true; done <"$out"
+  rm -f "$out"
+  command -v delv >/dev/null 2>&1 || { HOOK_DELV_INSTALLED=0; return 1; }
+}
+HOOK_TOKEN=""; HOOK_RECORD_TXT=""; HOOK_RECORD_FOR=""
+hook_published_token() {
+  local server="$1" key="$2" tok
+  HOOK_TOKEN=""
+  [[ $server == helper.?* ]] || return 0
+  case "$key" in crypt|access) [[ $server == "helper.${estate:-}."?* ]] || return 0 ;; esac
+  if [[ $HOOK_RECORD_FOR != "$server" ]]; then
+    HOOK_RECORD_FOR="$server"; HOOK_RECORD_TXT=""
+    hook_ensure_delv && HOOK_RECORD_TXT="$(hook_dns_txt_signed "_${server}" 12)"
+  fi
+  set -f
+  for tok in $HOOK_RECORD_TXT; do
+    [[ $tok == "${key}="* ]] && { HOOK_TOKEN="${tok#"${key}="}"; break; }
+  done
+  set +f
+  return 0
 }
 interview_round=0
 INTERVIEW_MAX_ROUNDS="${PROVISIONER_HOOK_INTERVIEW_MAX_ROUNDS:-12}"
@@ -162,7 +228,7 @@ Re-run the hook, or set PROVISIONER_HELPER=user@host and PROVISIONER_HELPER_PORT
 Set it in the environment before invoking the hook:
   • PROVISIONER_HELPER=user@host        (required)
   • PROVISIONER_HELPER_PORT=<port>      (optional, default 22)
-Nothing has been changed on this host."
+Nothing has been changed on this host$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " except that the package bind9-dnsutils was installed to read the estate record")."
   fi
   if [[ $helper_ok != 1 ]]; then
     parse_helper_target "$helper"
@@ -170,11 +236,18 @@ Nothing has been changed on this host."
     [[ -n $embedded_port || -n $embedded_rd ]] \
       && log "combined helper form: address='${helper}'${embedded_port:+ port='${embedded_port}'}${embedded_rd:+ remote-dir='${embedded_rd}'}"
   fi
+  if [[ $helper_ok != 1 && $helper != *@* && $helper =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    HOOK_DELV_INSTALL_OK=1; hook_published_token "$helper" user; HOOK_DELV_INSTALL_OK=0; bare_user="$HOOK_TOKEN"
+    if [[ $bare_user =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+      log "helper '${helper}' typed without an account: using the one its signed record names (${bare_user})"
+      helper="${bare_user}@${helper}"
+    fi
+  fi
   if [[ ! $helper =~ ^[A-Za-z0-9._@][A-Za-z0-9._@-]*@[A-Za-z0-9._-]+$ ]]; then
     case "$helper_src" in
       env)   die "PROVISIONER_HELPER='${helper}' is not user@host — fix it and re-run. Nothing has been changed.";;
       cache) say "cached helper '${helper}' is not user@host — discarding it and asking"; rm -f "$HELPER_CACHE";;
-      *)     say "expected user@host, try again";;
+      *)     say "could not work out the account for that name - type it as user@host, try again";;
     esac
     continue
   fi
@@ -187,17 +260,24 @@ Nothing has been changed on this host."
     port="${PROVISIONER_HELPER_PORT}"; port_src="env"; port_env_used=1
   elif [[ -f $PORT_CACHE && $port_cache_used == 0 ]]; then
     port="$(cat "$PORT_CACHE")"; port_src="cache"; port_cache_used=1
-  elif [[ $have_tty == 1 ]]; then
-    read -r -p "helper port [22]: " port </dev/tty \
-      || die "lost the controlling terminal while asking for the helper port — set PROVISIONER_HELPER_PORT and re-run."
-    port="${port:-22}"; port_src="prompt"
   else
-    port=22; port_src="default"
+    hook_published_token "$helper_server" port; port="$HOOK_TOKEN"; port_src="record"
+    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) && port="$((10#$port))" || { port=22; port_src="default"; }
   fi
-  if [[ ! $port =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+  if [[ ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
     case "$port_src" in
       env)   die "PROVISIONER_HELPER_PORT='${port}' is not a valid port number (1-65535) — fix it and re-run. Nothing has been changed.";;
-      cache) say "cached helper port '${port}' (${PORT_CACHE}) is not a valid port number — discarding it and asking"; rm -f "$PORT_CACHE";;
+      cache) say "cached helper port '${port}' (${PORT_CACHE}) is not a valid port number — discarding it and asking"; rm -f "$PORT_CACHE"
+             if [[ $helper_src == cache && $have_tty == 1 ]]; then
+               say "type the helper address again, as user@host:port when it is not on port 22"
+               rm -f "$HELPER_CACHE"; helper_cache_used=1; helper_ok=0
+             fi;;
+      target) if [[ $helper_src == env ]]; then
+                die "PROVISIONER_HELPER names the port '${port}', which is not a valid port number (1-65535) — fix it and re-run. Nothing has been changed."
+              fi
+              say "the port '${port}' typed after the address is not a number between 1 and 65535 - type the helper address again, as user@host:port"
+              [[ $helper_src == cache ]] && rm -f "$HELPER_CACHE"
+              helper_ok=0;;
       *)     say "port must be a number between 1 and 65535, try again";;
     esac
     continue
@@ -209,7 +289,7 @@ Nothing has been changed on this host."
     [[ $helper_src == env ]] && die "helper '${helper}' is unreachable on :${port} (TCP connect failed, ${HOOK_PROBE_MADE} tries) and it came from PROVISIONER_HELPER — check the address/port/DNS and re-run. Nothing has been changed."
     [[ $port_src == env ]] && die "helper is unreachable on :${port} (TCP connect failed, ${HOOK_PROBE_MADE} tries) and that port came from PROVISIONER_HELPER_PORT — check the address/port/DNS and re-run. Nothing has been changed."
     if [[ $have_tty == 1 ]]; then
-      say "helper unreachable on :${port} after ${HOOK_PROBE_MADE} tries — re-enter"
+      say "helper unreachable on :${port} after ${HOOK_PROBE_MADE} tries — re-enter the address (add :port if it is not on ${port})"
       rm -f "$HELPER_CACHE" "$PORT_CACHE"
       helper_cache_used=1; port_cache_used=1
       helper_ok=0
@@ -220,37 +300,29 @@ Nothing has been changed on this host."
   break
 done
 
-hook_dns_txt_signed() {
-  local name="$1" out secs="${2:-20}"
-  local filt='s/^[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+TXT[[:space:]]+//p'
-  command -v delv >/dev/null 2>&1 || return 0
-  out="$(timeout "$secs" delv -t TXT "$name" 2>/dev/null)"
-  if grep -qx '; fully validated' <<<"$out"; then
-    sed -n -E "$filt" <<<"$out" | tr -d '"'
-  fi
-  return 0
-}
 hook_published_fp() {
   local name txt tok v=""
   [[ $helper_server == helper.?* ]] || return 0
   name="_${helper_server}"
-  if ! command -v delv >/dev/null 2>&1; then
-    warn "the signed-lookup tool (delv, from the bind9 dnsutils package) is not installed on this machine, so the fingerprint published in DNS cannot be checked and is not used; the fingerprint must be typed (the normal path on a fresh box)."
+  if ! hook_ensure_delv; then
+    log "the signed-lookup tool (delv, from the bind9 dnsutils package) is not installed on this machine, so the fingerprint published in DNS cannot be checked and is not used; the fingerprint must be typed (the normal path on a fresh box)."
     return 0
   fi
   txt="$(hook_dns_txt_signed "$name")"
   if [[ -z $txt ]]; then
-    warn "no DNSSEC-validated record for the helper's fingerprint was found (unsigned, unvalidated or absent), so it is not used; the fingerprint must be typed."
+    log "no DNSSEC-validated record for the helper's fingerprint was found (unsigned, unvalidated or absent), so it is not used; the fingerprint must be typed."
     return 0
   fi
+  set -f
   for tok in $txt; do
     [[ $tok == hostkey=* ]] && { v="${tok#hostkey=}"; break; }
   done
+  set +f
   [[ -n $v ]] || return 0
   if [[ $v =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
     printf '%s' "$v"
   else
-    warn "the helper record publishes a host-key fingerprint of the wrong shape; ignoring it."
+    log "the helper record publishes a host-key fingerprint of the wrong shape; ignoring it."
   fi
   return 0
 }
@@ -262,9 +334,11 @@ hook_published_shape() {
   name="_${helper_server}"
   txt="$(hook_dns_txt_signed "$name" 8)"
   [[ -n $txt ]] || return 0
+  set -f
   for tok in $txt; do
     [[ $tok == shape=* ]] && { v="${tok#shape=}"; break; }
   done
+  set +f
   case "$v" in own|shared) printf '%s' "$v" ;; esac
   return 0
 }
@@ -279,7 +353,7 @@ hook_pin_helper_key() {
     [[ -z $want ]] || log "using the host-key fingerprint published with this estate's records; it is still checked against the key the helper shows."
   fi
   if [[ -z $want && $have_pin == 0 && ${PROVISIONER_HELPER_TOFU:-} != 1 && $have_tty == 1 ]]; then
-    read -r -p "The seedbox's identity fingerprint (starts with SHA256:), as published with this estate: " want </dev/tty \
+    read -r -p "To be sure this is the right machine, paste its identity fingerprint (starts with SHA256:, published with this estate): " want </dev/tty \
       || die "lost the controlling terminal while asking for the helper host-key fingerprint."
   fi
   want="${want//[[:space:]]/}"
@@ -292,7 +366,7 @@ hook_pin_helper_key() {
     fi
     die "no host-key fingerprint for the helper, and none pinned on this host, so the password is NOT sent.
 Set PROVISIONER_HELPER_FINGERPRINT=SHA256:... (the value published for this estate) and run again.
-Nothing has been changed on this host."
+Nothing has been changed on this host$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " except that the package bind9-dnsutils was installed to read the estate record")."
   fi
   [[ $want =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "the helper host-key fingerprint is not in the form SHA256:<43 characters> - fix it and run again. Nothing has been changed."
   if (( have_pin )); then
@@ -343,9 +417,9 @@ elif [[ $auth_hint == key ]]; then
   log "helper auth is 'key' — no password needed"
 elif [[ $have_tty == 1 ]]; then
   if [[ $auth_hint == password ]]; then
-    pw_prompt="helper password: "
+    pw_prompt="helper password (nothing shows as you type): "
   else
-    pw_prompt="helper password (empty for SSH key): "
+    pw_prompt="helper password (nothing shows as you type; just press Enter if this machine signs in with a key): "
   fi
   read -rsp "$pw_prompt" pw </dev/tty; printf '\n' >&2
   if [[ -n $pw ]]; then
@@ -445,7 +519,7 @@ hook_crypt_vault_from_file() {
   return $rc
 }
 hook_crypt_key_interview() {
-  local src="${PROVISIONER_HELPER_CRYPT_KEY_FILE:-}" ans pw pw2 salt n weakdie="" dflt=n scheme="${PROVISIONER_HELPER_CRYPT_SCHEME:-}" vf="${PROVISIONER_VAULT_PASS_FILE:-}"
+  local recorded_choice="" rec_scheme="" src="${PROVISIONER_HELPER_CRYPT_KEY_FILE:-}" ans pw pw2 salt n weakdie="" dflt=n scheme="${PROVISIONER_HELPER_CRYPT_SCHEME:-}" vf="${PROVISIONER_VAULT_PASS_FILE:-}"
   [[ $scheme == stored ]] || dflt=d
   if [[ -s $HELPER_CRYPT_KEY ]]; then
     log "using the seedbox encryption key already stored at ${HELPER_CRYPT_KEY}"
@@ -465,21 +539,28 @@ hook_crypt_key_interview() {
     hook_crypt_vault_from_file "$vf" || die "PROVISIONER_VAULT_PASS_FILE names ${vf}, which is missing, unreadable, empty or could not be turned into a key"
     log "the seedbox encryption key was worked out from the vault password and stored at ${HELPER_CRYPT_KEY}"
   elif [[ $have_tty == 1 ]]; then
+    hook_published_token "$helper_server" crypt
+    rec_scheme="$scheme"; [[ -n $rec_scheme ]] || rec_scheme="$(cat "$HELPER_CRYPT_SCHEME_FILE" 2>/dev/null)"
+    if [[ $HOOK_TOKEN == 1 ]]; then case "${rec_scheme%% *}" in derived-v1) recorded_choice=d ;; stored) recorded_choice=t ;; esac
+    else hook_published_token "$helper_server" access; [[ $HOOK_TOKEN == rclone ]] && recorded_choice=a; fi
     for n in 1 2 3; do
+      if [[ -n $recorded_choice ]]; then ans="$recorded_choice"; log "the estate's record says the seedbox folder choice is '${ans}'; not asking"
+      else
       read -rp "encrypt this estate's seedbox folder (only a new or already-encrypted one; an existing plain folder must be moved first)? n = no / a = no encryption but reach it through the access path (an encrypted folder is refused at first use) / d = work the key out from the vault password, one secret to remember (default) / g = generate a key for me / t = type the key I already have: " ans <"$hook_tty_dev"
+      fi
       case "${ans:-$dflt}" in
         n|N|no) ( umask 077; : > "$HELPER_CRYPT_NONE" ) 2>/dev/null; log "no seedbox encryption chosen"; break ;;
         a|A) ( umask 022; printf 'rclone\n' > "$HELPER_ACCESS" ) || die "could not record the access-path setting at ${HELPER_ACCESS}"
              log "no seedbox encryption; the seedbox is reached through the access path"; break ;;
         d|D)
-          if [[ -z ${PROVISIONER_ESTATE:-} ]]; then
+          if [[ -z ${PROVISIONER_ESTATE:-} && $helper_server != "helper.${estate}."?* ]]; then
             read -rp "deriving for estate ${estate} (the name is part of the key). Right? y / n (default y): " ans <"$hook_tty_dev"
             case "${ans:-y}" in y|Y|yes) ;; *) say "set PROVISIONER_ESTATE to the right estate name and run again, or answer another way"; continue ;; esac
           else say "deriving for estate ${estate}"; fi
-          IFS= read -rsp "vault password: " pw <"$hook_tty_dev"; printf '\n' >"$hook_tty_dev"
+          IFS= read -rsp "vault password (nothing shows as you type): " pw <"$hook_tty_dev"; printf '\n' >"$hook_tty_dev"
           if ! hook_crypt_weak "$pw"; then unset pw; weakdie=1; say "$HOOK_CRYPT_WEAK_MSG"; continue; fi
           weakdie=""
-          IFS= read -rsp "vault password again: " pw2 <"$hook_tty_dev"; printf '\n' >"$hook_tty_dev"
+          IFS= read -rsp "vault password again (nothing shows as you type): " pw2 <"$hook_tty_dev"; printf '\n' >"$hook_tty_dev"
           if [[ $pw != "$pw2" ]]; then unset pw pw2; say "the two entries did not match, try again"; continue; fi
           salt=0; hook_crypt_derive_store "$pw" || salt=$?; unset pw pw2
           (( salt == 0 )) || die "could not work out and store the key (python3 needed) - nothing was stored"
@@ -967,8 +1048,19 @@ hook_crypt() { bash -c "$(declare -f hook_crypt_fetch_main); hook_crypt_fetch_ma
 hook_crypt_on() { hook_crypt on; }
 hook_access_path_only() { hook_crypt_on && ! hook_crypt keyed; }
 hook_crypt_get() {
+  local errf rc=0 l logged=1
+  errf="$(umask 077; mktemp 2>/dev/null)" || errf=""
+  if [[ -z $errf ]]; then
+    HELPER="$helper" PROVISIONER_HELPER_PORT="$port" PROVISIONER_HELPER_PASS_FILE="$HELPER_PASS_FILE" \
+      PROVISIONER_REMOTE_DIR="${HOOK_CRYPT_RD-${_RD}}" PROVISIONER_HELPER_ID="$hook_crypt_key" hook_crypt get "$@" || rc=$?
+    return "$rc"
+  fi
   HELPER="$helper" PROVISIONER_HELPER_PORT="$port" PROVISIONER_HELPER_PASS_FILE="$HELPER_PASS_FILE" \
-    PROVISIONER_REMOTE_DIR="${HOOK_CRYPT_RD-${_RD}}" PROVISIONER_HELPER_ID="$hook_crypt_key" hook_crypt get "$@"
+    PROVISIONER_REMOTE_DIR="${HOOK_CRYPT_RD-${_RD}}" PROVISIONER_HELPER_ID="$hook_crypt_key" hook_crypt get "$@" 2>"$errf" || rc=$?
+  while IFS= read -r l; do _hook_log_file "$l" || logged=0; done <"$errf"
+  if [[ ${HOOK_VERBOSE:-0} == 1 || $logged == 0 ]] || (( rc != 0 && rc != 2 )); then cat "$errf" >&2; fi
+  rm -f "$errf"
+  return "$rc"
 }
 hook_crypt_key=""
 hook_crypt_pick_key() {
@@ -1018,9 +1110,9 @@ fetch_lib() {
     if (( RD_PROBE )); then
       rc=0; hook_probe_remote_dir "$estate" || rc=$?
       (( rc == 0 )) || return "$rc"
-      (( hook_probe_have_lib )) && [[ -s ./helper-lib.sh ]] && return 0
+      (( hook_probe_have_lib )) && [[ -s ${HOOK_WORK}/helper-lib.sh ]] && return 0
     fi
-    rc=0; hook_crypt_fetch_one "$LIB_REMOTE" ./helper-lib.sh || rc=$?
+    rc=0; hook_crypt_fetch_one "$LIB_REMOTE" "${HOOK_WORK}/helper-lib.sh" || rc=$?
     case "$rc" in
       0) return 0 ;;
       1) fetch_fail_reason="the encrypted helper fetch hit a transport fault"; return 1 ;;
@@ -1031,19 +1123,19 @@ fetch_lib() {
   if (( RD_PROBE )); then
     rc=0; hook_probe_remote_dir "$estate" || rc=$?
     (( rc == 0 )) || return "$rc"
-    (( hook_probe_have_lib )) && [[ -s ./helper-lib.sh ]] && return 0
+    (( hook_probe_have_lib )) && [[ -s ${HOOK_WORK}/helper-lib.sh ]] && return 0
   fi
   if [[ $auth_hint != password ]]; then
     rc=0
     out="$(timeout "${PROVISIONER_HELPER_PROBE_TIMEOUT:-25}" \
       scp -v -P "$port" -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o BatchMode=yes \
         "${cm_opts[@]}" "${key_id_opt[@]}" \
-        -- "${helper}:${LIB_REMOTE}" ./helper-lib.sh 2>&1)" || rc=$?
-    if [[ $rc -eq 0 && -s ./helper-lib.sh ]]; then
+        -- "${helper}:${LIB_REMOTE}" "${HOOK_WORK}/helper-lib.sh" 2>&1)" || rc=$?
+    if [[ $rc -eq 0 && -s ${HOOK_WORK}/helper-lib.sh ]]; then
       hook_note_verified_id "$out"
       return 0
     fi
-    rm -f ./helper-lib.sh
+    rm -f "${HOOK_WORK}/helper-lib.sh"
     key_fail="$(classify_ssh_failure "$out" "$rc")"
   fi
 
@@ -1051,9 +1143,9 @@ fetch_lib() {
     fetch_fail_reason="key auth did not work (${key_fail:-no key attempt}) and no helper password is available at ${HELPER_PASS_FILE}"
     return 2
   fi
-  rc=0; out="$(printf 'get %s ./helper-lib.sh\n' "$LIB_REMOTE" | hook_sftp_pass)" || rc=$?
-  [[ $rc -eq 0 && -s ./helper-lib.sh ]] && return 0
-  rm -f ./helper-lib.sh
+  rc=0; out="$(printf 'get %s %s\n' "$LIB_REMOTE" "${HOOK_WORK}/helper-lib.sh" | hook_sftp_pass)" || rc=$?
+  [[ $rc -eq 0 && -s ${HOOK_WORK}/helper-lib.sh ]] && return 0
+  rm -f "${HOOK_WORK}/helper-lib.sh"
   local class; class="$(classify_ssh_failure "$out" "$rc")"
   [[ $rc -eq 0 && $class == auth ]] && class=missing
   case "$class" in
@@ -1223,7 +1315,7 @@ hook_probe_remote_dir() {
   for i in 0 1; do [[ ${verdict[i]} == present ]] && keep="${work}/c${i}"; done
   if [[ ${verdict[0]} == present && ${verdict[1]} == present ]]; then both=1; keep="${work}/c0"; fi
   if [[ -n $keep && ( $both -eq 1 || ${verdict[0]} != "${verdict[1]}" ) ]]; then
-    cp "$keep" ./helper-lib.sh 2>/dev/null && [[ -s ./helper-lib.sh ]] || { rm -f ./helper-lib.sh; keep=""; }
+    cp "$keep" "${HOOK_WORK}/helper-lib.sh" 2>/dev/null && [[ -s ${HOOK_WORK}/helper-lib.sh ]] || { rm -f "${HOOK_WORK}/helper-lib.sh"; keep=""; }
   else keep=""; fi
   rm -rf "$work"
   local where0="'${cands[0]}'" where1="the helper login root"
@@ -1347,8 +1439,8 @@ _log_prerepo_fingerprints() {
     return 0
   fi
   for f in helper-lib.sh; do
-    if [[ -f "./${f}" ]]; then
-      h="$(sha256sum "./${f}" 2>/dev/null)" && h="${h%% *}" || h=""
+    if [[ -f "${HOOK_WORK}/${f}" ]]; then
+      h="$(sha256sum "${HOOK_WORK}/${f}" 2>/dev/null)" && h="${h%% *}" || h=""
       out+=" ${f}=${h:0:12}"
       [[ -n $h ]] || out+="unhashable"
       [[ -n $h ]] && PREREPO_FINGERPRINTS+="${f} ${h}"$'\n'
@@ -1365,25 +1457,36 @@ HOOK_LIB_SHA256="d632ea188f0bdfbb13edd54dca69db78d4c668b785950e3e14dcb651253b8c2
 PUBLIC_MIRROR_RAW_BASE="https://raw.githubusercontent.com/thanadiosa/prometheus/main"
 HOOK_LIB_URL="${PROVISIONER_HOOK_LIB_URL:-${PUBLIC_MIRROR_RAW_BASE}/helper-lib.sh}"
 hook_fetch_pinned_lib() {
-  local try tries d tmp url="$HOOK_LIB_URL"
+  local try tries d tmp url="$HOOK_LIB_URL" legacy_wait="${PROVISIONER_HOOK_LIB_RETRY_WAIT:-}" budget=330 slept=0 nap=2 w
   [[ $url == https://* ]] && url+="?h=${HOOK_LIB_SHA256}"
-  d="$(umask 077; mktemp -d ./helper-lib.pin.XXXXXX)" || die "cannot make a scratch directory for the pinned helper-lib.sh"
+  d="$(umask 077; mktemp -d "${HOOK_WORK}/pin.XXXXXX")" || die "cannot make a scratch directory for the pinned helper-lib.sh"
   tmp="${d}/lib"
-  tries="${PROVISIONER_HOOK_LIB_TRIES:-12}"
-  for ((try = 1; try <= tries; try++)); do
+  tries="${PROVISIONER_HOOK_LIB_TRIES:-}"
+  [[ -n $legacy_wait && -z $tries ]] && tries=12
+  for ((try = 1; ; try++)); do
     if command -v curl >/dev/null 2>&1; then
       curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 120 -o "$tmp" "$url" 2>/dev/null || : > "$tmp"
     else
       wget -q --https-only -T 60 -O "$tmp" "$url" 2>/dev/null || : > "$tmp"
     fi
     if [[ -s $tmp ]] && hook_lib_matches "$tmp"; then
-      mv -f "$tmp" ./helper-lib.sh; rm -rf "$d"
+      mv -f "$tmp" "${HOOK_WORK}/helper-lib.sh"; rm -rf "$d"
       log "pinned helper-lib.sh (sha256/12 ${HOOK_LIB_SHA256:0:12}) fetched from the public mirror matches the hash baked into this hook"; return 0
     fi
-    (( try < tries )) && sleep "${PROVISIONER_HOOK_LIB_RETRY_WAIT:-30}"
+    [[ -n $tries ]] && (( try >= tries )) && break
+    if [[ -n $legacy_wait ]]; then
+      w=$legacy_wait
+    else
+      w=$(( nap > 60 ? 60 : nap ))
+      (( w > budget - slept )) && w=$(( budget - slept ))
+      (( w > 0 )) || break
+      nap=$(( nap * 2 )); slept=$(( slept + w ))
+    fi
+    log "the public mirror did not serve the pinned helper-lib.sh (try ${try}); trying again in ${w} s"
+    sleep "$w"
   done
   rm -rf "$d"
-  die "the helper-lib.sh served by the public mirror does not match the hash pinned in this hook (${HOOK_LIB_SHA256:0:12}) after ${tries} tries over several minutes. Was the code published within the last minutes? Run the one-liner again in five minutes. If it keeps failing, treat it as tampering and do not continue."
+  die "the helper-lib.sh served by the public mirror does not match the hash pinned in this hook (${HOOK_LIB_SHA256:0:12}) after ${try} tries over several minutes. Was the code published within the last minutes? Run the one-liner again in five minutes. If it keeps failing, treat it as tampering and do not continue."
 }
 hook_lib_matches() {
   local got
@@ -1394,15 +1497,16 @@ hook_select_lib() {
   local here
   if [[ -n $HOOK_LIB_SHA256 ]]; then hook_fetch_pinned_lib; return 0; fi
   [[ -n ${BASH_SOURCE[0]:-} ]] && here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || here=""
-  if [[ -n $here && -s ${here}/helper-lib.sh && ! ${here}/helper-lib.sh -ef ./helper-lib.sh ]]; then
-    cp -f "${here}/helper-lib.sh" ./helper-lib.sh
+  if [[ -n $here && -s ${here}/helper-lib.sh ]]; then
+    cp -f "${here}/helper-lib.sh" "${HOOK_WORK}/helper-lib.sh"
     log "helper-lib.sh is NOT hash-pinned: this hook carries no baked sha256 (a run from a checkout) - using the checkout's own ${here}/helper-lib.sh"
     return 0
   fi
   die "this copy of the hook has no checksum for its helper library baked in, and there is no checked copy of helper-lib.sh beside it, so it will not run the library the helper serves (that would run as root, unchecked). Run the one-liner from the install guide (docs/handbook/FIRST-BOOTSTRAP.md) to get the published hook, or run this hook from a checkout of the repository in another directory."
 }
 hook_select_lib
-. ./helper-lib.sh
+. "${HOOK_WORK}/helper-lib.sh"
+hook_work_clean
 
 
 
@@ -1423,7 +1527,7 @@ else
   die "cannot reach helper '${helper}' on port ${port} — the deploy key and the seed images both live there, so nothing can proceed.
 ${_hd_last:+Last library line: ${_hd_last}
 }Read the [helper-lib] line above for WHICH fault this is: a refused/unanswered port means nothing was listening and neither the key ('${PROVISIONER_HELPER_ID:-<none threaded>}') nor the password ('${HELPER_PASS_FILE}') was tried — check PROVISIONER_HELPER_PORT before either of them.
-Nothing has been changed on this host."
+Nothing has been changed on this host$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " except that the package bind9-dnsutils was installed to read the estate record")."
 fi
 
 ref_is_sane() {
@@ -1686,10 +1790,15 @@ _vbc_tag_ok() {
 }
 
 _vbc_judge() {
-  local d="$1" allowed="$2" sha kind why ok="" reasons="" rr lv st ignf
+  local d="$1" allowed="$2" want="${3:-}" sha kind why ok="" reasons="" rr lv st ignf
   local -a G=(git -C "$d" -c core.fsmonitor=false -c core.hooksPath=/dev/null)
-  sha="$("${G[@]}" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" && [[ $sha =~ ^[0-9a-f]{40}$ ]] \
-    || { echo "the checkout has no readable commit"; return 1; }
+  if [[ -n $want ]]; then
+    [[ $want =~ ^[0-9a-f]{40}$ ]] && "${G[@]}" cat-file -e "${want}^{commit}" 2>/dev/null && sha="$want" \
+      || { echo "the commit to be judged (${want:0:40}) is not a full commit id that this clone holds"; return 1; }
+  else
+    sha="$("${G[@]}" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" && [[ $sha =~ ^[0-9a-f]{40}$ ]] \
+      || { echo "the checkout has no readable commit"; return 1; }
+  fi
   for kind in gate candidate; do
     if why="$(_vbc_tag_ok "$d" "$([[ $kind == candidate ]] && echo "$(dirname "$allowed")/allowed-candidate" || echo "$allowed")" "$kind" "$sha")"; then
       if [[ $kind == candidate ]] && ! _vbc_candidates_allowed "$d" "$allowed"; then
@@ -1700,6 +1809,7 @@ _vbc_judge() {
     reasons+="${reasons:+; }${why}"
   done
   [[ -n $ok ]] || { echo "$reasons"; return 1; }
+  [[ -z $want ]] || { echo "$ok"; return 0; }
   rr="$("${G[@]}" for-each-ref refs/replace 2>/dev/null)" || { echo "git could not list the replace refs of ${d}, so the checkout cannot be judged"; return 1; }
   [[ -z $rr ]] \
     || { echo "the checkout carries replace refs, which can swap what git shows for what is signed"; return 1; }
@@ -1722,7 +1832,7 @@ _vbc_judge() {
 }
 
 verify_build_commit() {
-  local d="$1" scratch allowed line n=0 rc gmaj gmin
+  local d="$1" want="${2:-}" scratch allowed line n=0 rc gmaj gmin
   export GIT_NO_REPLACE_OBJECTS=1
   unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_DIR GIT_WORK_TREE
   command -v ssh-keygen >/dev/null 2>&1 || { echo "ssh-keygen is not installed, so no signature can be checked"; return 1; }
@@ -1751,7 +1861,7 @@ verify_build_commit() {
   done <<< "${HOOK_CANDIDATE_SIGNERS:-}"
   cat "$allowed" "${scratch}/allowed-candidate-only" > "${scratch}/allowed-candidate"
   if (( n == 0 )); then echo "this hook carries no release keys"; rc=1
-  else rc=0; _vbc_judge "$d" "$allowed" || rc=$?; fi
+  else rc=0; _vbc_judge "$d" "$allowed" "$want" || rc=$?; fi
   rm -rf "$scratch"
   return $rc
 }
@@ -1816,8 +1926,7 @@ _compare_staged_to_checkout() {
   local drift_lib="${REPO_DIR}/bootstrap/staged-drift.sh"
   local name sha rc summary="" drift="" drift_detail="" short="" answer="" scope=""
   local n_checked=0 n_drift=0 n_local=0 n_differs=0
-  local can_restage=1 restage_why="" restage_why_long="" forced="" pass_note="" read_rc=0
-  local ask_timeout
+  local stop_advice="" stop_why="" drift_stops=0 can_restage=1 restage_why="" restage_why_long="" forced="" pass_note=""
   local genesis_main="${REPO_DIR}/bootstrap/genesis.sh"
   local hook_main="${REPO_DIR}/bootstrap/hook.sh"
   if [[ -z $PREREPO_FINGERPRINTS ]]; then
@@ -1903,21 +2012,27 @@ ${drift_detail%$'\n'}"
     restage_why_long="${restage_why} (looked for ${genesis_main} and ${hook_main}) — an old pinned ref is the usual reason."
   fi
 
-  printf '%s\n' "$scope" >&2
-  printf '%s' "$drift" >&2
+  _drift_say() { log "staged-vs-checkout: $*"; }
+  drift_stops=0
+  { (( n_local > 0 )) || { (( n_differs > 0 )) && [[ -z ${PROVISIONER_VERSION:-} ]]; }; } && drift_stops=1
+  if (( drift_stops )) && [[ -z ${PROVISIONER_STAGED_DRIFT:-} ]]; then
+    printf '\n[hook] %s\n' "${n_drift} of the ${n_checked} scripts fetched from the helper do not match this checkout in a way nothing here explains; stopping (details in the log; PROVISIONER_STAGED_DRIFT=continue goes on anyway)" >&2
+  else
+    printf '\n[hook] %s\n' "${n_drift} of the ${n_checked} scripts fetched from the helper are not the latest; carrying on with the fresh checkout (details in the log)" >&2
+  fi
+  _drift_say "$scope"
+  _drift_say "$drift"
   if (( n_local == 0 )) && [[ -z ${PROVISIONER_VERSION:-} ]]; then
-    printf '%s\n' "  fix with: bootstrap/genesis.sh helper" >&2
+    _drift_say "fix with: bootstrap/genesis.sh helper"
   fi
   if [[ -n ${PROVISIONER_VERSION:-} ]] && (( n_differs > 0 )); then
-    printf '%s\n' "  (pinned to version '${PROVISIONER_VERSION}' — the helper may be NEWER than the pin, not older)" >&2
+    _drift_say "(pinned to version '${PROVISIONER_VERSION}' — the helper may be NEWER than the pin, not older)"
   fi
   if [[ -n $restage_why ]]; then
-    printf '%s\n' "  ${restage_why}" >&2
+    _drift_say "${restage_why}"
     log "staged-vs-checkout: ${restage_why_long}"
   fi
 
-  ask_timeout="${PROVISIONER_HOOK_DRIFT_TIMEOUT:-60}"
-  [[ $ask_timeout =~ ^[0-9]+$ ]] && (( ask_timeout >= 1 )) || ask_timeout=60
 
   forced="${PROVISIONER_STAGED_DRIFT:-}"
   case "${forced,,}" in
@@ -1929,36 +2044,36 @@ ${drift_detail%$'\n'}"
     answer="$forced"
     log "staged-vs-checkout: answering '${answer}' from PROVISIONER_STAGED_DRIFT (no question asked)"
   elif [[ ${have_tty:-0} == 1 ]]; then
-    if (( can_restage == 1 )); then
-      printf '%s\n' "  [R] re-stage the helper from this checkout and start over   (default)" >&2
-      printf '%s\n' "  [c] continue with what already ran" >&2
-      printf '%s\n' "  [n] stop" >&2
-      read -r -t "$ask_timeout" -p "choice [R/c/n]: " answer </dev/tty || read_rc=$?
+    if (( drift_stops )); then
+      answer=stop; log "staged-vs-checkout: console, no question - STOPPING by default (PROVISIONER_STAGED_DRIFT=continue overrides)"
     else
-      printf '%s\n' "  [C] continue with what already ran   (default)" >&2
-      printf '%s\n' "  [n] stop" >&2
-      read -r -t "$ask_timeout" -p "continue anyway? [Y/n]: " answer </dev/tty || read_rc=$?
-    fi
-    if (( read_rc > 128 )); then
-      printf '\n%s\n' "continuing (no answer in ${ask_timeout}s)" >&2
-      log "staged-vs-checkout: no answer in ${ask_timeout}s — continuing (this question must never be able to wedge a walk-away lap)"
-      return 0
-    elif (( read_rc != 0 )); then
-      printf '\n%s\n' "continuing (the console went away while asking)" >&2
-      log "staged-vs-checkout: lost the controlling terminal while asking — continuing"
+      log "staged-vs-checkout: console, no question - continuing (PROVISIONER_STAGED_DRIFT=restage|stop chooses otherwise)"
       return 0
     fi
   else
-    log "staged-vs-checkout: no controlling terminal and no PROVISIONER_STAGED_DRIFT — continuing without asking, exactly as every lap before this question existed"
-    return 0
+    if (( drift_stops )); then
+      answer=stop; log "staged-vs-checkout: no terminal, no question - STOPPING by default (PROVISIONER_STAGED_DRIFT=continue overrides)"
+    else
+      log "staged-vs-checkout: no controlling terminal and no PROVISIONER_STAGED_DRIFT — continuing without asking, exactly as every lap before this question existed"
+      return 0
+    fi
   fi
 
   case "${answer,,}" in
     n|no|stop)
+      if (( n_local > 0 )); then
+        stop_advice="The difference is THIS checkout's own local edit: commit or discard it and re-run the hook (the helper needs nothing; a re-stage would push the edit onto it)."
+      elif (( n_differs > 0 )) && [[ -z ${PROVISIONER_VERSION:-} ]]; then
+        stop_advice="The helper's copy is one no history here explains (hand-edited there, or newer than this checkout): look at what the helper serves first; re-stage with \`bootstrap/genesis.sh helper\` only if this checkout is the one to trust, then re-run the hook. PROVISIONER_STAGED_DRIFT=continue goes on anyway."
+      else
+        stop_advice="Re-stage from a current checkout: \`bootstrap/genesis.sh helper\` for this estate, then re-run the hook."
+      fi
       pass_note=""
       [[ -s ${HELPER_PASS_FILE:-} ]] && pass_note=", the helper password at ${HELPER_PASS_FILE}"
-      die "stopped at your request — the staged code does not match this checkout.
-Re-stage from a current checkout: \`bootstrap/genesis.sh helper\` for this estate, then re-run the hook.
+      if [[ -n $forced ]]; then stop_why="stopped at your request (PROVISIONER_STAGED_DRIFT=${forced})"
+      else stop_why="stopped, not at your request: the drift is one nothing here explains, and stopping is the default (PROVISIONER_STAGED_DRIFT=continue goes on anyway)"; fi
+      die "${stop_why} — the staged code does not match this checkout.
+${stop_advice}
 Nothing has been PROVISIONED (no VM, no user, no sshd change), but this host is no longer bare: git is installed, the GitHub read-only deploy key is at ${DEPLOY_KEY}${pass_note}, and the provisioner checkout is at ${REPO_DIR}."
       ;;
     r|re|restage|"")
@@ -1987,10 +2102,66 @@ export PROVISIONER_REPO_DIR="$REPO_DIR"
 export PROVISIONER_REPO_COMMIT="$REPO_COMMIT"
 export PROVISIONER_VERSION
 export PROVISIONER_RESTORE_LEGACY_AGAIN
+[[ ${PROVISIONER_LOCK_DIFF_OK:-} == 1 ]] && export PROVISIONER_LOCK_DIFF_OK || unset PROVISIONER_LOCK_DIFF_OK
+hook_check_estates_commit() {
+  local want="$1" e="${estate:-}" f txt hit=0 tmp="" out="" last="" n=1 got=0 intree=0
+  local tries="${PROVISIONER_CLONE_TRIES:-3}" pause="${PROVISIONER_CLONE_RETRY_PAUSE:-15}"
+  local repo="${REPO_URL%prometheus.git}landscapes.git"
+  local -a T=()
+  local tail_="so this build is refused here, before anything is wiped or handed over. Nothing has been changed"
+  for f in "$NEEDLE_MAIN" "${NEEDLE_MAIN%/*}"/needle-*.sh; do
+    [[ -r $f ]] || continue
+    txt="$(sed -E 's/(^|[[:space:]])#.*$//' "$f" 2>/dev/null)"
+    if grep -Eq '\$\{?PROVISIONER_ESTATES_COMMIT' <<<"$txt"; then hit=1; break; fi
+  done
+  (( hit == 1 )) || die "the version being built (${PROVISIONER_VERSION:-the newest}) predates holding the estate settings at one exact commit: its start-up scripts never read PROVISIONER_ESTATES_COMMIT, and it would take the NEWEST settings without saying so, ${tail_}. Build it without the setting (and put the older settings back by a commit, see the handbook's \"going back\"), or pick a version that has it."
+  [[ $e =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "the estate name '${e}' is not a plain name, so its settings cannot be checked, ${tail_}"
+  [[ -d ${REPO_DIR}/estates/${e} ]] && intree=1
+  if ! tmp="$(umask 077; mktemp -d "${HOOK_WORK:-/tmp}/estates-hold.XXXXXX" 2>/dev/null)" || [[ -z $tmp ]]; then
+    die "no private folder could be made to check the estate settings commit ${want:0:12}, ${tail_}"
+  fi
+  chmod 0700 "$tmp" 2>/dev/null || true
+  if ! git init -q --bare "$tmp" >/dev/null 2>&1; then
+    rm -rf -- "$tmp"; die "a scratch repository could not be made to check the estate settings commit ${want:0:12}, ${tail_}"
+  fi
+  command -v timeout >/dev/null 2>&1 && T=(timeout 120)
+  while (( n <= tries )); do
+    if out="$(GIT_TERMINAL_PROMPT=0 ${T[@]+"${T[@]}"} git -C "$tmp" -c core.fsmonitor=false -c core.hooksPath=/dev/null fetch --quiet --no-tags "$repo" '+refs/heads/main:refs/remotes/origin/main' 2>&1)"; then got=1; break; fi
+    (( n < tries )) && { log "settings repository fetch failed (try ${n} of ${tries}) - retrying in ${pause}s"; sleep "$pause"; }
+    n=$(( n + 1 ))
+  done
+  if (( got != 1 )); then
+    last="$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | sed -E 's#(://)[^/@[:space:]]*@#\1#g')"
+    rm -rf -- "$tmp"
+    die "the settings repository could not be reached or read to check the estate settings commit ${want:0:12} (git said: ${last:-nothing}), ${tail_}"
+  fi
+  if ! [[ "$(git -C "$tmp" cat-file -t "${want}^{commit}" 2>/dev/null)" == commit ]] \
+     || ! git -C "$tmp" merge-base --is-ancestor "$want" refs/remotes/origin/main 2>/dev/null; then
+    rm -rf -- "$tmp"
+    die "the estate settings commit ${want:0:12} is not a commit of the settings repository's main branch (a mistyped id, a side branch, a fork or a pull request look the same), ${tail_}"
+  fi
+  if (( intree == 0 )) && ! [[ "$(git -C "$tmp" cat-file -t "${want}:estates/${e}" 2>/dev/null)" == tree ]]; then
+    rm -rf -- "$tmp"
+    die "estate '${e}' has no folder in the estate settings commit ${want:0:12} (and none in the engine's own tree), ${tail_}"
+  fi
+  rm -rf -- "$tmp"
+  if (( intree == 1 )); then
+    log "estate settings commit ${want:0:12} is on the settings repository's main (this estate lives in the engine's own tree: the hold is fetched and kept all the same)"
+  else
+    log "estate settings commit ${want:0:12} is on the settings repository's main and holds the folder of estate '${e}'"
+  fi
+}
+if [[ -n ${PROVISIONER_ESTATES_COMMIT:-} ]]; then
+  [[ $PROVISIONER_ESTATES_COMMIT =~ ^[0-9a-f]{40}$ ]] \
+    || die "PROVISIONER_ESTATES_COMMIT is not a full commit id (40 lower-case hex characters): the build is refused here, nothing has been changed"
+  hook_check_estates_commit "$PROVISIONER_ESTATES_COMMIT"
+  export PROVISIONER_ESTATES_COMMIT
+fi
 
 log "handing off to the checkout's needle: ${NEEDLE_MAIN}"
 _hook_feed_line "[hook] pre-repo phase complete — handing off to the checkout's needle"
 _hook_log_file "[hook] ── end of the pre-repo phase; everything below runs from ${REPO_DIR} ──"
+trap - ERR; [[ ${_et_fd:-2} == 2 ]] || exec {_et_fd}>&-
 exec /bin/bash "$NEEDLE_MAIN" "$helper" "$estate"
 
 die "could not exec ${NEEDLE_MAIN} — the checkout is present but unrunnable"
