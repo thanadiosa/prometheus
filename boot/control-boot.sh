@@ -479,6 +479,7 @@ if [[ $_build_kind == candidate ]]; then
   log "WARNING: THIS IS A CANDIDATE BUILD: this node builds a commit signed only as a candidate by a release signer, which is NOT a passed gate run (the PVE host's estate is a test estate)."
 fi
 unset _build_kind
+[[ ! -r "${REPO_DIR}/bootstrap/prerelease-gate.sh" ]] || _pr_why="$(bash "${REPO_DIR}/bootstrap/prerelease-gate.sh" "$REPO_DIR" "$PROVISIONER_VERSION" "${estate:-}" env)" || die "${_pr_why}"
 
 [[ -r $CONTROL_INIT ]] \
   || die "the checkout at ${REPO_DIR} has no bootstrap/control-init.sh — either the clone is incomplete or this commit predates the split of the boot logic into the repo.

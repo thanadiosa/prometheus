@@ -631,7 +631,7 @@ _HELPER_CRYPT_CANARY='.provisioner-crypt-canary'
 _CRY_CANARY_OK=""
 _helper_crypt_canary_put() {
   local f; f="$(umask 077; mktemp "${TMPDIR:-/tmp}/prov-canary.XXXXXX" 2>/dev/null)" || return 1
-  printf 'provisioner crypt canary (#1075)\n' > "$f"
+  printf 'provisioner crypt canary\n' > "$f"
   _helper_crypt_session copyto -- "$f" "prov-crypt:${_HELPER_CRYPT_CANARY}"
   rm -f "$f"; [ "$_CRY_RC" -eq 0 ]
 }

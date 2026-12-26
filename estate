@@ -2,8 +2,9 @@
 _et="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../bootstrap/err-trap.sh"
 [[ -r $_et ]] && . "$_et"; declare -F err_trap_install >/dev/null && err_trap_install; unset _et
 
-ESTATE_REV=2026122101
+ESTATE_REV=2026122204
 set -uo pipefail
+EST_LC_ALL_SET="${LC_ALL+yes}"; EST_LC_ALL="${LC_ALL-}"
 export LC_ALL=C
 for v in ${!RCLONE_*}; do unset "$v"; done
 
@@ -15,7 +16,7 @@ die() { printf 'estate: %s\n' "$*" >&2; exit 2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  printf '%s\n' 'usage: estate init <zone>' '       estate <name> status' '       estate <name> mount [dir] [--rw]' '       estate <name> umount' '       estate <name> key [--new]' '       estate <name> keyring [--jenkins]' '       estate <name> fetch <container> [dest]' '       estate <name> push <container> [src]' '       estate <name> build [--go|--follow]' '       estate version' >&2
+  printf '%s\n' 'usage: estate init <zone>' '       estate <name> status' '       estate <name> mount [dir] [--rw]' '       estate <name> umount' '       estate <name> key [--new]' '       estate <name> keyring [--jenkins]' '       estate <name> fetch <container> [dest]' '       estate <name> push <container> [src]' '       estate <name> build [--go|--follow]' '       estate sessions status | start [name] | update [name]' '       estate version' >&2
   exit 2
 }
 
@@ -873,7 +874,7 @@ cmd_fetch() {
 
 cmd_push() {
   local name="$1"; shift
-  local c="" src="" dry="" a latest k
+  local c="" src="" dry="" a latest skipped k
   for a in "$@"; do
     case "$a" in
       --dry-run) dry="--dry-run" ;;
@@ -885,20 +886,33 @@ cmd_push() {
   container_ok "$c" || die "'$c' is not a container name (lower-case letters, digits, dashes)"
   have ssh-keygen || die "ssh-keygen is not installed (it comes with ssh)"
   if [ -z "$src" ]; then
-    latest="$(ls -1 "$(fetch_root)/${c}" 2>/dev/null | grep -v '^\.' | sort | tail -n1)"
-    [ -n "$latest" ] || die "no fetched set for ${c} under $(fetch_root)/${c}; give the folder: estate ${name} push ${c} <src>"
+    latest=""; skipped=""
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      if [ -e "$(fetch_root)/${c}/${a}/INCOMPLETE" ]; then skipped="${skipped} ${a}"; else latest="$a"; break; fi
+    done <<EOF
+$(ls -1 "$(fetch_root)/${c}" 2>/dev/null | grep -v '^\.' | sort -r)
+EOF
+    [ -z "$skipped" ] || printf 'skipped, marked INCOMPLETE by the fetch:%s\n' "$skipped" >&2
+    [ -n "$latest" ] || die "no complete fetched set for ${c} under $(fetch_root)/${c}; give the folder: estate ${name} push ${c} <src>"
     src="$(fetch_root)/${c}/${latest}"
   fi
   case "$src" in *[[:cntrl:]]*) die "the folder name has a control character" ;; esac
   for k in repos memory conversations logins; do
     [ -d "${src}/${k}" ] && [ ! -L "${src}/${k}" ] || die "${src} is not a fetched set: no ${k} folder in it"
   done
+  [ ! -e "${src}/INCOMPLETE" ] || die "${src} is marked INCOMPLETE: that fetch did not end well, so nothing is restored from it"
+  set -- --repo-dir "${src}/repos" --memory-dir "${src}/memory" --conversations-dir "${src}/conversations" --logins-dir "${src}/logins"
+  if [ -d "${src}/hostconf" ] && [ ! -L "${src}/hostconf" ]; then set -- "$@" --host-conf-dir "${src}/hostconf"
+  else printf 'note: no hostconf folder in %s; the container gets the host settings of THIS laptop\n' "$src" >&2; fi
+  if [ -f "${src}/gitconfig" ] && [ ! -L "${src}/gitconfig" ]; then set -- "$@" --gitconfig-file "${src}/gitconfig"
+  else printf 'note: no gitconfig in %s; the container gets the git identity of THIS laptop\n' "$src" >&2; fi
+  if [ -d "${src}/materialized" ] && [ ! -L "${src}/materialized" ]; then set -- "$@" --materialized-dir "${src}/materialized"
+  else printf 'note: no materialized folder in %s; none is sent\n' "$src" >&2; fi
   if [ -n "$dry" ]; then
-    run_mover "$name" copy --dry-run --repo-dir "${src}/repos" --memory-dir "${src}/memory" \
-      --conversations-dir "${src}/conversations" --logins-dir "${src}/logins" "$c"
+    run_mover "$name" copy --dry-run "$@" "$c"
   else
-    run_mover "$name" copy --repo-dir "${src}/repos" --memory-dir "${src}/memory" \
-      --conversations-dir "${src}/conversations" --logins-dir "${src}/logins" "$c"
+    run_mover "$name" copy "$@" "$c"
   fi
 }
 
@@ -975,10 +989,621 @@ cmd_build() {
   printf 'the hook is running on the box; to watch it: estate %s mount, then estate %s build --follow\n' "$name" "$name"
 }
 
+
+IFS= read -r -d '' SESS_PROBE <<'EOS' || :
+P=${ESTATE_PROC:-/proc}; C=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; Q=$1
+val() { printf '%s\n' "$J" | sed -n 's/.*"'"$1"'":"\{0,1\}\([A-Za-z0-9._-]*\).*/\1/p'; }
+real=$(cd -P "$2" 2>/dev/null && pwd -P) || real=-
+printf 'dir %s %s\n' "$real" "$(printf '%s' "$real" | sed 's/[^A-Za-z0-9]/-/g')"
+for d in "$P"/[0-9]*; do
+  p=${d##*/}
+  { IFS= read -r l < "$d/stat"; } 2>/dev/null || continue
+  { IFS= read -r cm < "$d/comm"; } 2>/dev/null || cm=""
+  ex=$(readlink "$d/exe" 2>/dev/null) || ex=""
+  ex=${ex%" (deleted)"}
+  case "$ex" in
+    */claude|*/claude.exe|*/claude/versions/*) ;;
+    *) [ "$cm" = claude ] || continue ;;
+  esac
+  set -- ${l##*") "}
+  [ "$1" != Z ] || continue
+  q=$2; shift 19; start=$1
+  up=,
+  while [ "${q:-0}" -gt 0 ]; do
+    up="$up$q,"
+    { IFS= read -r l < "$P/$q/stat"; } 2>/dev/null || break
+    set -- ${l##*") "}
+    q=$2
+  done
+  kids=0
+  for s in "$P"/[0-9]*/stat; do
+    { IFS= read -r l < "$s"; } 2>/dev/null || continue
+    set -- ${l##*") "}
+    [ "$2" != "$p" ] || kids=$((kids + 1))
+  done
+  w=$(readlink "$d/cwd" 2>/dev/null) || w=""
+  a=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | sed -n -e '/^--resume$/{n;p;}' -e '/^-r$/{n;p;}' -e 's/^--resume=//p')
+  case "$a" in *[!0-9a-f-]*) a="" ;; esac
+  [ "${#a}" = 36 ] || a=""
+  m=$(tr '\0' '\n' < "$d/environ" 2>/dev/null | sed -n 's/^ESTATE_SESSION=//p')
+  case "$m" in *[!a-z0-9._-]*) m="" ;; esac
+  v=""; s=""; u=""; e=""; k=""; r=""; t=""; h=""
+  case "$ex" in */claude/versions/*) v=${ex##*/} ;; esac
+  J=$(cat "$C/sessions/$p.json" 2>/dev/null) || J=""
+  if [ -n "$J" ] && [ "$(val procStart)" = "$start" ]; then
+    [ -n "$v" ] || v=$(val version)
+    s=$(val sessionId); u=$(val status); e=$(val entrypoint); k=$(val kind)
+    for f in "$C"/projects/*/"$s".jsonl; do
+      [ -n "$s" ] && [ -f "$f" ] && [ "$(find "$f" -type f 2>/dev/null)" = "$f" ] || continue
+      g=${f%/*}; h="${h:-,}${g##*/},"
+      [ -n "$r" ] || r=quiet
+      [ -z "$(find "$f" "${f%.jsonl}" -type f -mmin "-$Q" 2>/dev/null)" ] || r=recent
+      n=$(awk '/"name":"(CronCreate|ScheduleWakeup)"/ { n = 1 } END { print n + 0 }' "$f" 2>/dev/null) || n=""
+      [ "$t" = 1 ] || t=$n
+    done
+    if [ "$t" = 0 ]; then
+      if [ -n "$a" ] && [ "$a" != "$s" ]; then t=2; fi
+      b=$(val startedAt); c=$(val sessionSince)
+      case "$b$c" in ''|*[!0-9]*) ;; *) if [ "$(( ${c:-0} - ${b:-0} ))" -gt 60000 ]; then t=2; fi ;; esac
+    fi
+  fi
+  printf 'proc %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' "$p" "$up" "$start" "${v:--}" "${s:--}" "${u:--}" "${e:--}" "${k:--}" "$kids" "${r:--}" "${t:--}" "${a:--}" "${m:--}" "${h:--}" "${w:--}"
+done
+echo end
+EOS
+IFS= read -r -d '' SESS_HAS <<'EOS' || :
+d=$(cd -P "$1" 2>/dev/null && pwd -P) || d=$1
+want=$2; shift 2
+g="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$d" | sed 's/[^A-Za-z0-9]/-/g')"
+if [ "$want" = last ]; then
+  for x in "$g"/*.jsonl; do if [ -f "$x" ]; then echo yes; exit 0; fi; done
+  echo no; exit 0
+fi
+[ -f "$g/$want.jsonl" ] || { echo no; exit 0; }
+new=-
+for x in "$g"/*.jsonl; do
+  n=${x##*/}; n=${n%.jsonl}
+  [ "$x" -nt "$g/$want.jsonl" ] || continue
+  case " $* " in *" $n "*) continue ;; esac
+  if [ "$new" = - ] || [ "$x" -nt "$g/$new.jsonl" ]; then new=$n; fi
+done
+echo "yes $new"
+EOS
+IFS= read -r -d '' SESS_STOP <<'EOS' || :
+P=${ESTATE_PROC:-/proc}; pid=$1; want=$2
+same() {
+  { IFS= read -r l < "$P/$pid/stat"; } 2>/dev/null || return 1
+  set -- ${l##*") "}
+  [ "$1" != Z ] || return 1
+  shift 19
+  [ "$1" = "$want" ]
+}
+J=$(cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/$pid.json" 2>/dev/null) || exit 3
+now() { printf '%s\n' "$J" | sed -n 's/.*"'"$1"'":"\([A-Za-z0-9._-]*\)".*/\1/p'; }
+u=$(now status)
+[ "$(now sessionId)" = "$3" ] || exit 3
+[ "${u:--}" = "$4" ] || exit 3
+same || exit 3
+kill -TERM "$pid" || exit 1
+n=0
+while same; do n=$((n + 1)); [ "$n" -le 30 ] || exit 2; sleep 1; done
+exit 0
+EOS
+IFS= read -r -d '' SESS_WHERE <<'EOS' || :
+PATH="$HOME/.local/bin:$PATH"; export PATH
+c=$(command -v claude) || { echo none; exit 0; }
+f=$(readlink -f "$c") || f=$c
+case "$f" in
+  */node_modules/@anthropic-ai/claude-code/*) ;;
+  *) echo own; exit 0 ;;
+esac
+m=${f%%/node_modules/@anthropic-ai/claude-code/*}
+if [ -w "$m/node_modules/@anthropic-ai" ] && [ -w "$m/node_modules/@anthropic-ai/claude-code" ]; then echo "npm ${m%/lib}"; else echo "root ${m%/lib}"; fi
+EOS
+SESS_CLAUDE='PATH="$HOME/.local/bin:$PATH"; export PATH; exec claude "$@"'
+
+SESS_QUIET_MIN=10
+SESS_FILE=""; SESS_OWNER=""; SESS_N=0; SESS_SEL=""; SESS_NEW=""
+SN=(); SC=(); SU=(); SD=(); ST=(); SV=(); SR=(); SM=()
+SESS_SEEN=""; SESS_SEEN_BAD=no
+S_BOX=""; S_WIN=no; S_HOW=none; S_WHY=""; S_PID=""; S_START=""; S_VER=-; S_SID=-; S_STATUS=-; S_ENTRY=-; S_KIND=-; S_KIDS=0; S_QUIET=-; S_TIMER=-; S_MANY=0; S_DIR=yes; S_OWN=-; S_HOME=-; S_TIED=0; S_PANES=0; S_CMD=""; S_MARK=""; S_KEEP=""
+J_IS=""; J_WHY=""
+
+sess_bad() { die "${SESS_FILE}, line $1: $2. Nothing was done. A line reads: session <name> <container> <user> <folder> <tmux session>[:<window>] <yes|no> [<last|conversation id> [<remote control name>]]"; }
+
+sess_load() {
+  local own="${CFG_DIR}/sessions" sys="${ESTATE_SESSIONS_SYSTEM_FILE:-/etc/provisioner-dev-sessions.conf}"
+  local line no=0 j kind name c user dir tm auto conv remote
+  local re_name='^[a-z0-9][a-z0-9._-]{0,63}$' re_box='^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' re_user='^([a-z_][a-z0-9_-]{0,31}|[1-9][0-9]{0,9})$'
+  local re_dir='^/[A-Za-z0-9._/-]{0,200}$' re_tmux='^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}(:[A-Za-z0-9_][A-Za-z0-9_-]{0,63})?$'
+  local re_conv='^(last|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$' re_remote='^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$'
+  if [ -e "$own" ]; then
+    SESS_FILE="$own"
+    if [ -e "$sys" ]; then printf 'note: your own %s is read; the one of the build (%s) is not\n' "$own" "$sys" >&2; fi
+  elif [ -e "$sys" ]; then SESS_FILE="$sys"
+  else die "no sessions are declared on this machine. Write them into ${own}, one line each: session <name> <container> <user> <folder> <tmux session>[:<window>] <yes|no> [<last|conversation id> [<remote control name>]]"
+  fi
+  [ -f "$SESS_FILE" ] && [ -r "$SESS_FILE" ] || die "cannot read ${SESS_FILE}"
+  while IFS= read -r line || [ -n "$line" ]; do
+    no=$(( no + 1 ))
+    kind=""; name=""; c=""; user=""; dir=""; tm=""; auto=""; conv=""; remote=""
+    read -r kind name c user dir tm auto conv remote <<<"$line" || :
+    case "$kind" in
+      ''|'#'*) continue ;;
+      owner) SESS_OWNER="$name"; continue ;;
+      session) ;;
+      *) sess_bad "$no" "it starts with neither session nor owner" ;;
+    esac
+    [[ $name =~ $re_name ]] || sess_bad "$no" "the session name is missing or not plain (lower-case letters, digits, dot, dash, underscore)"
+    [[ $c =~ $re_box ]] || sess_bad "$no" "the container name is missing or not plain"
+    [[ $user =~ $re_user ]] && [ "$user" != root ] || sess_bad "$no" "the user in the container is missing, not plain, or root"
+    [[ $dir =~ $re_dir ]] || sess_bad "$no" "the folder is missing or not a plain absolute path"
+    [[ $tm =~ $re_tmux ]] || sess_bad "$no" "the tmux name is missing or not plain"
+    case "$auto" in yes|no) ;; *) sess_bad "$no" "yes or no is missing after the tmux name" ;; esac
+    [ -n "$conv" ] || conv=last
+    [[ $conv =~ $re_conv ]] || sess_bad "$no" "the conversation is neither last nor a conversation id"
+    [ "$remote" != - ] || remote=""
+    [ -z "$remote" ] || [[ $remote =~ $re_remote ]] || sess_bad "$no" "the remote control name is not plain (letters, digits, blank, dot, dash, underscore)"
+    [ "$dir" = / ] || dir="${dir%/}"
+    j=0
+    while [ "$j" -lt "$SESS_N" ]; do
+      [ "$name" != "${SN[$j]}" ] || sess_bad "$no" "the session name ${name} is used twice"
+      if [ "${tm%%:*}" = "${ST[$j]%%:*}" ]; then
+        case "${tm}|${ST[$j]}" in
+          *:*'|'*:*) [ "$tm" != "${ST[$j]}" ] || sess_bad "$no" "the tmux window ${tm} is used twice" ;;
+          *) sess_bad "$no" "the tmux session ${tm%%:*} is used twice; give each session its own window (${tm%%:*}:<window>)" ;;
+        esac
+      fi
+      if [ "$c" = "${SC[$j]}" ] && [ "$dir" = "${SD[$j]}" ]; then
+        if [ "$conv" = last ] || [ "$conv" = "${SV[$j]}" ] || [ "${SV[$j]}" = last ]; then
+          sess_bad "$no" "${name} and ${SN[$j]} share a container and a folder, so each must name its own conversation (last would open the other's)"
+        fi
+      fi
+      j=$(( j + 1 ))
+    done
+    SN[$SESS_N]="$name"; SC[$SESS_N]="$c"; SU[$SESS_N]="$user"; SD[$SESS_N]="$dir"; ST[$SESS_N]="$tm"; SV[$SESS_N]="$conv"; SR[$SESS_N]="$remote"; SM[$SESS_N]=""
+    SESS_N=$(( SESS_N + 1 ))
+  done < "$SESS_FILE"
+  [ "$SESS_N" -gt 0 ] || die "${SESS_FILE} declares no session"
+  if [ "$SESS_FILE" = "$own" ]; then SESS_SEEN="${own}.seen"; else SESS_SEEN="${XDG_STATE_HOME:-$HOME/.local/state}/estate/sessions.seen"; fi
+  sess_recall
+}
+
+sess_recall() {
+  local name c dir conv id rest j re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  [ -f "$SESS_SEEN" ] && [ -r "$SESS_SEEN" ] || return 0
+  while read -r name c dir conv id rest; do
+    if [ -n "$rest" ] || ! [[ $id =~ $re ]]; then continue; fi
+    j=0
+    while [ "$j" -lt "$SESS_N" ]; do
+      if [ "$name $c $dir $conv" = "${SN[$j]} ${SC[$j]} ${SD[$j]} ${SV[$j]}" ]; then
+        sess_holder "$j" "$id"
+        [ -n "$H_NAME" ] || SM[$j]="$id"
+      fi
+      j=$(( j + 1 ))
+    done
+  done < "$SESS_SEEN"
+  return 0
+}
+
+H_NAME=""
+sess_holder() {
+  local j=0
+  H_NAME=""
+  while [ "$j" -lt "$SESS_N" ]; do
+    if [ "$j" != "$1" ] && { [ "$2" = "${SV[$j]}" ] || [ "$2" = "${SM[$j]}" ]; }; then H_NAME="${SN[$j]}"; return 0; fi
+    j=$(( j + 1 ))
+  done
+}
+
+sess_remember() {
+  local j=0 tmp="${SESS_SEEN}.new.$$"
+  [ "${SM[$1]}" != "$2" ] || return 0
+  SM[$1]="$2"
+  if ! ( umask 077; mkdir -p "${SESS_SEEN%/*}" && [ ! -d "$SESS_SEEN" ] || exit 1
+         while [ "$j" -lt "$SESS_N" ]; do
+           [ -z "${SM[$j]}" ] || printf '%s %s %s %s %s\n' "${SN[$j]}" "${SC[$j]}" "${SD[$j]}" "${SV[$j]}" "${SM[$j]}"
+           j=$(( j + 1 ))
+         done > "$tmp" && mv -f "$tmp" "$SESS_SEEN" ) 2>/dev/null; then
+    [ "$SESS_SEEN_BAD" = yes ] || printf 'note: could not write %s, so the conversations seen now are not remembered\n' "$SESS_SEEN" >&2
+    SESS_SEEN_BAD=yes
+  fi
+}
+
+sess_pick() {
+  local j=0 all="" known=""
+  while [ "$j" -lt "$SESS_N" ]; do
+    known="${known}${known:+, }${SN[$j]}"; all="${all} ${j}"
+    if [ -n "${1:-}" ] && [ "$1" = "${SN[$j]}" ]; then SESS_SEL="$j"; return 0; fi
+    j=$(( j + 1 ))
+  done
+  [ -z "${1:-}" ] || die "'$1' is not a session declared in ${SESS_FILE} (declared: ${known}). Nothing was done."
+  SESS_SEL="$all"
+}
+
+sess_box() {
+  S_BOX="$(docker inspect --type container -f '{{.State.Status}}' "$1" 2>/dev/null </dev/null)" || S_BOX=absent
+  [ -n "$S_BOX" ] || S_BOX=absent
+}
+
+sess_window() {
+  local s="${ST[$1]%%:*}" w="" id name dead keep cmd list re='ESTATE_SESSION=([a-z0-9._-]+)'
+  case "${ST[$1]}" in *:*) w="${ST[$1]#*:}" ;; esac
+  S_WIN=no; S_PANES=0; S_CMD=""; S_MARK=""; S_KEEP=""
+  tmux has-session -t "=${s}" >/dev/null 2>&1 </dev/null || return 0
+  list="$(tmux list-panes -s -t "=${s}:" -F '#{window_id}|#{window_name}|#{pane_dead}|#{remain-on-exit}|#{pane_start_command}' 2>/dev/null </dev/null)" || list=""
+  if [ -z "$list" ] || [ -z "$w" ]; then S_WIN=yes; fi
+  while IFS='|' read -r id name dead keep cmd; do
+    case "$id" in @*) ;; *) continue ;; esac
+    if [ -n "$w" ] && [ "$name" != "$w" ]; then continue; fi
+    S_WIN=yes; S_PANES=$(( S_PANES + 1 )); S_CMD=""; S_KEEP="$keep"
+    if [ "$S_PANES" = 1 ] && [ "$dead" = 0 ]; then S_CMD="$cmd"; fi
+  done <<<"$list"
+  if [[ $S_CMD =~ $re ]]; then S_MARK="${BASH_REMATCH[1]}"; fi
+}
+
+sess_tmux() {
+  ( if [ "$EST_LC_ALL_SET" = yes ]; then LC_ALL="$EST_LC_ALL"; else unset LC_ALL; fi; exec tmux "$@" ) </dev/null
+}
+
+sess_mine() {
+  local i="$1" m="$2" up="$3" s="$4" a="$5" kd="$6" h="$7" w="$8" j=0
+  M_IS=no
+  if [ "$m" != - ] && [ "$up" = , ]; then
+    if [ "$m" = "$S_MARK" ]; then M_IS=window; return 0; fi
+    while [ "$j" -lt "$SESS_N" ]; do
+      if [ "${m%.*.*.*}" = "${SN[$j]}" ]; then if [ "$j" = "$i" ]; then M_IS=yes; fi; return 0; fi
+      j=$(( j + 1 ))
+    done
+  elif [ "$m" = - ] && [ -z "$S_MARK" ] && [ "$up" = , ] && [ "$S_DOCKED" = 1 ]; then
+    case "$S_CMD" in *"docker exec "*" ${SC[$i]} claude"*) M_IS=window; return 0 ;; esac
+  fi
+  if [ "$s" != - ]; then sess_holder "$i" "$s"; else sess_holder "$i" "$a"; fi
+  [ -z "$H_NAME" ] || return 0
+  for j in "$s" "$a"; do
+    if [ "$j" != - ] && { [ "$j" = "${SV[$i]}" ] || [ "$j" = "${SM[$i]}" ]; }; then M_IS=yes; return 0; fi
+  done
+  if [ "${SV[$i]}" != last ]; then
+    if [ "$s" = - ] && [ "$a" = - ]; then M_IS=doubt; fi
+    return 0
+  fi
+  case "$h" in
+    *",${S_OWN},"*) M_IS=yes ;;
+    -) if [ "$w" = "$S_REAL" ]; then M_IS=yes; else M_IS=doubt; fi ;;
+    *) if [ "$w" = "$S_REAL" ]; then M_IS=doubt; fi ;;
+  esac
+  if [ "$m" != - ] && [ "$up" != , ] && [ "$M_IS" = yes ]; then if [ -n "${SM[$i]}" ]; then M_IS=no; else M_IS=doubt; fi; fi
+  case "${M_IS}/${kd}" in yes/interactive|yes/-) ;; yes/*) M_IS=doubt ;; esac
+}
+M_IS=no; S_REAL=-; S_DOCKED=0
+
+sess_look() {
+  local i="$1" out nl=$'\n' tag pids=" " hits=0 doubt="" child x p up st v s u e kd k r t a m h w
+  S_HOW=none; S_WHY=""; S_PID=""; S_START=""; S_VER=-; S_SID=-; S_STATUS=-; S_ENTRY=-; S_KIND=-; S_KIDS=0; S_QUIET=-; S_TIMER=-; S_MANY=0; S_DIR=yes; S_OWN=-; S_HOME=-; S_TIED=0; S_REAL=-; S_DOCKED=0
+  sess_box "${SC[$i]}"
+  sess_window "$i"
+  [ "$S_BOX" = running ] || return 0
+  out="$(docker exec -u "${SU[$i]}" "${SC[$i]}" sh -c "$SESS_PROBE" estate-probe "$SESS_QUIET_MIN" "${SD[$i]}" 2>/dev/null </dev/null)" || out=""
+  case "${nl}${out}" in
+    *"${nl}end") ;;
+    *) S_HOW=unsure; S_WHY="looking inside container ${SC[$i]} as ${SU[$i]} failed"; return 0 ;;
+  esac
+  while read -r tag p up x; do
+    case "$tag" in
+      dir) S_REAL="$p"; S_OWN="$up" ;;
+      proc) pids="${pids}${p} "; if [ "$up" = , ]; then S_DOCKED=$(( S_DOCKED + 1 )); fi ;;
+    esac
+  done <<<"$out"
+  [ "$S_REAL" != - ] || S_DIR=no
+  while read -r tag p up st v s u e kd k r t a m h w; do
+    [ "$tag" = proc ] || continue
+    child=no
+    for x in ${up//,/ }; do case "$pids" in *" ${x} "*) child=yes ;; esac; done
+    [ "$child" = no ] || continue
+    sess_mine "$i" "$m" "$up" "$s" "$a" "$kd" "$h" "$w"
+    case "$M_IS" in
+      doubt) doubt="${doubt}${doubt:+, }${p}" ;;
+      window|yes)
+        hits=$(( hits + 1 ))
+        if [ "$M_IS" = window ]; then S_TIED=1; fi
+        S_PID="$p"; S_START="$st"; S_VER="$v"; S_SID="$s"; S_STATUS="$u"; S_ENTRY="$e"; S_KIND="$kd"; S_KIDS="$k"; S_QUIET="$r"; S_TIMER="$t"; S_HOME="$h" ;;
+    esac
+  done <<<"$out"
+  if [ "$hits" -gt 0 ]; then
+    S_HOW=run; S_MANY="$hits"
+    if [ "$hits" = 1 ] && [ "$S_TIED" = 1 ] && [ "$S_SID" != - ]; then
+      sess_holder "$i" "$S_SID"
+      case "${H_NAME}${S_HOME}" in *",${S_OWN},"*) if [ -z "$H_NAME" ]; then sess_remember "$i" "$S_SID"; fi ;; esac
+    fi
+  elif [ -n "$doubt" ]; then S_HOW=unsure; S_WHY="a Claude runs in container ${SC[$i]} that does not say which conversation it holds, or could be left over from it (process ${doubt} there); end it if it is not needed, then try again"
+  fi
+}
+
+sess_ver() { if [ "$1" = - ]; then printf 'Claude, version not known'; else printf 'Claude %s' "$1"; fi; }
+
+sess_say() {
+  local i="$1" where="container ${SC[$1]}, tmux ${ST[$1]}"
+  case "$S_HOW" in
+    run)
+      printf '%s: running, %s (%s)' "${SN[$i]}" "$(sess_ver "$S_VER")" "$where"
+      [ "$S_MANY" -le 1 ] || printf '; %s copies of it run' "$S_MANY"
+      [ "$S_WIN" = yes ] || printf '; opened outside its tmux window'
+      if [ "$S_SID" != - ] && [ "${SV[$i]}" != last ] && [ "$S_SID" != "${SV[$i]}" ]; then printf '; it holds conversation %s, not the declared one' "$S_SID"; fi
+      printf '\n' ;;
+    unsure) printf '%s: cannot tell whether it runs: %s\n' "${SN[$i]}" "$S_WHY" ;;
+    *)
+      case "$S_BOX" in
+        running) if [ "$S_WIN" = yes ]; then printf '%s: not running, though its tmux window is open (%s)\n' "${SN[$i]}" "$where"; else printf '%s: not running (%s)\n' "${SN[$i]}" "$where"; fi ;;
+        absent) printf '%s: not running: there is no container %s on this machine\n' "${SN[$i]}" "${SC[$i]}" ;;
+        *) printf '%s: not running: container %s is %s\n' "${SN[$i]}" "${SC[$i]}" "$S_BOX" ;;
+      esac ;;
+  esac
+}
+
+sess_open() {
+  local i="$1" sid="${2:-}" s="${ST[$1]%%:*}" w="" cmd mark
+  case "${ST[$i]}" in *:*) w="${ST[$i]#*:}" ;; esac
+  mark="${SN[$i]}.$(date +%s).$$.${RANDOM}"
+  cmd="docker exec -it -e ESTATE_SESSION=${mark} -u ${SU[$i]} -w ${SD[$i]} ${SC[$i]} sh -c '${SESS_CLAUDE}' claude"
+  if [ -n "$sid" ]; then
+    printf '%s: opens conversation %s, the one it held%s\n' "${SN[$i]}" "$sid" "$(sess_undeclared "$i" "$sid")"
+    cmd="${cmd} --resume ${sid}"
+  else
+    A_HAS=""
+    if [ -n "${SM[$i]}" ]; then
+      sess_ask "$i" "${SM[$i]}"
+      case "$A_HAS" in
+        yes*) sid="${SM[$i]}"; printf '%s: opens conversation %s, the one it held when last seen%s\n' "${SN[$i]}" "$sid" "$(sess_undeclared "$i" "$sid")" ;;
+        no) printf '%s: the conversation it held when last seen (%s) is no longer kept\n' "${SN[$i]}" "${SM[$i]}" ;;
+        *) printf '%s: NOT opened: looking for its last conversation in container %s failed\n' "${SN[$i]}" "${SC[$i]}"; return 1 ;;
+      esac
+    fi
+    if [ -z "$sid" ]; then
+      sess_ask "$i" "${SV[$i]}"
+      case "${SV[$i]}/${A_HAS}" in
+        last/yes*) printf '%s: opens the last conversation kept for %s\n' "${SN[$i]}" "${SD[$i]}" ;;
+        last/no) printf '%s: there is no earlier conversation for %s, so a new one starts\n' "${SN[$i]}" "${SD[$i]}" ;;
+        */yes*) sid="${SV[$i]}"; printf '%s: opens conversation %s, the declared one\n' "${SN[$i]}" "$sid" ;;
+        */no) printf '%s: NOT opened: its declared conversation is not kept in container %s for %s\n' "${SN[$i]}" "${SC[$i]}" "${SD[$i]}"; return 1 ;;
+        *) printf '%s: NOT opened: looking for its conversation in container %s failed\n' "${SN[$i]}" "${SC[$i]}"; return 1 ;;
+      esac
+    fi
+    if [ -n "$sid" ]; then
+      cmd="${cmd} --resume ${sid}"
+      case "$A_HAS" in
+        'yes -') ;;
+        *) printf '%s: WARNING: that folder keeps a NEWER conversation, %s, and nothing shows whose it is, so it is not opened. If it is the one of this session, declare its id in %s\n' "${SN[$i]}" "${A_HAS#yes }" "${CFG_DIR}/sessions" ;;
+      esac
+    elif [ "$A_HAS" != no ]; then cmd="${cmd} --continue"
+    fi
+  fi
+  [ -z "${SR[$i]}" ] || cmd="${cmd} --remote-control '${SR[$i]}'"
+  if [ -z "$w" ]; then
+    sess_tmux new-session -d -s "$s" -x 200 -y 50 "$cmd" || { printf '%s: NOT opened: tmux refused\n' "${SN[$i]}"; return 1; }
+  else
+    tmux has-session -t "=${s}" >/dev/null 2>&1 </dev/null || sess_tmux new-session -d -s "$s" -n shell || { printf '%s: NOT opened: tmux refused\n' "${SN[$i]}"; return 1; }
+    sess_tmux new-window -d -t "=${s}:" -n "$w" "$cmd" || { printf '%s: NOT opened: tmux refused\n' "${SN[$i]}"; return 1; }
+  fi
+}
+A_HAS=""
+
+sess_undeclared() { if [ "${SV[$1]}" != last ] && [ "${SV[$1]}" != "$2" ]; then printf ' (NOT the declared one, %s)' "${SV[$1]}"; fi; return 0; }
+
+sess_ask() {
+  local j=0 others=()
+  others[0]=-
+  while [ "$j" -lt "$SESS_N" ]; do
+    if [ "$j" != "$1" ]; then others[${#others[@]}]="${SV[$j]}"; others[${#others[@]}]="${SM[$j]:--}"; fi
+    j=$(( j + 1 ))
+  done
+  A_HAS="$(docker exec -u "${SU[$1]}" "${SC[$1]}" sh -c "$SESS_HAS" estate-has "${SD[$1]}" "$2" "${others[@]}" 2>/dev/null </dev/null)" || A_HAS=""
+}
+
+sess_wait() {
+  local i="$1" n=0 seen=0
+  while :; do
+    sess_look "$i"
+    if [ "$S_HOW" = run ]; then seen=$(( seen + 1 )); else seen=0; fi
+    if [ "$seen" = 2 ]; then
+      printf '%s: opened, %s runs. To look at it: tmux attach -t %s\n' "${SN[$i]}" "$(sess_ver "$S_VER")" "${ST[$i]}"
+      return 0
+    fi
+    if [ "$S_WIN" != yes ]; then printf '%s: NOT running: Claude ended at once and its tmux window closed\n' "${SN[$i]}"; return 1; fi
+    if [ "$n" -ge "${ESTATE_SESSIONS_WAIT:-30}" ]; then
+      printf '%s: its tmux window is open, but no Claude was seen in it yet; look: tmux attach -t %s\n' "${SN[$i]}" "${ST[$i]}"; return 1
+    fi
+    n=$(( n + 1 )); sleep 1
+  done
+}
+
+sess_start() {
+  local i="$1"
+  sess_box "${SC[$i]}"
+  case "$S_BOX" in
+    running) ;;
+    exited|created)
+      docker start "${SC[$i]}" >/dev/null </dev/null || { printf '%s: container %s did not start (docker said why above)\n' "${SN[$i]}" "${SC[$i]}"; return 1; }
+      printf 'container %s was stopped; it is started. Only the container: what VS Code runs after a start (a tunnel, a firewall) was not run.\n' "${SC[$i]}" ;;
+    absent) printf '%s: there is no container %s on this machine\n' "${SN[$i]}" "${SC[$i]}"; return 1 ;;
+    *) printf '%s: container %s is %s; it was left as it is\n' "${SN[$i]}" "${SC[$i]}" "$S_BOX"; return 1 ;;
+  esac
+  sess_look "$i"
+  if [ "$S_BOX" != running ]; then printf '%s: container %s does not stay up (it is %s)\n' "${SN[$i]}" "${SC[$i]}" "$S_BOX"; return 1; fi
+  case "$S_HOW" in
+    run) printf 'nothing opened: '; sess_say "$i"; return 0 ;;
+    unsure) printf 'nothing opened: '; sess_say "$i"; return 1 ;;
+  esac
+  if [ "$S_WIN" = yes ]; then printf 'nothing opened: '; sess_say "$i"; printf '  close that window (tmux attach -t %s), then start it again\n' "${ST[$i]}"; return 1; fi
+  if [ "$S_DIR" = no ]; then printf '%s: NOT opened: container %s has no folder %s\n' "${SN[$i]}" "${SC[$i]}" "${SD[$i]}"; return 1; fi
+  sess_open "$i" || return 1
+  sess_wait "$i"
+}
+
+sess_install() {
+  local i="$1" c="${SC[$1]}" u="${SU[$1]}" how prefix out rc=0 re='^[0-9]+(\.[0-9]+)+'
+  SESS_NEW=""
+  sess_box "$c"
+  if [ "$S_BOX" != running ]; then printf 'container %s is %s: nothing installed\n' "$c" "$S_BOX"; return 1; fi
+  how="$(docker exec -u "$u" "$c" sh -c "$SESS_WHERE" estate-where 2>/dev/null </dev/null)" || how=""
+  prefix="${how#* }"
+  case "$how" in
+    own) out="$(docker exec -u "$u" "$c" sh -c "$SESS_CLAUDE" claude update 2>&1 </dev/null)" || rc=$? ;;
+    npm\ /*) out="$(docker exec -u "$u" "$c" npm install -g --prefix "$prefix" @anthropic-ai/claude-code@latest 2>&1 </dev/null)" || rc=$? ;;
+    root\ /*) out="$(docker exec -u 0 "$c" npm install -g --prefix "$prefix" @anthropic-ai/claude-code@latest 2>&1 </dev/null)" || rc=$? ;;
+    none) printf 'container %s: no Claude is installed for %s: nothing installed\n' "$c" "$u"; return 1 ;;
+    *) printf 'container %s: looking for the installed Claude failed: nothing installed\n' "$c"; return 1 ;;
+  esac
+  if [ "$rc" != 0 ]; then
+    printf 'container %s: the installation FAILED (exit %s); no session was restarted. It said:\n' "$c" "$rc"
+    sed 's/^/  /' <<<"$out"
+  fi
+  out="$(docker exec -u "$u" "$c" sh -c "$SESS_CLAUDE" claude --version 2>/dev/null </dev/null)" || out=""
+  if ! [[ $out =~ $re ]]; then
+    printf 'container %s: ATTENTION: the Claude installed there does NOT START any more. What runs goes on, but a session that ends now cannot be opened again: install Claude there by hand before you close one. No session was restarted.\n' "$c"
+    return 1
+  fi
+  if [ "$rc" != 0 ]; then printf 'container %s: the Claude installed there still starts (%s)\n' "$c" "${BASH_REMATCH[0]}"; return 1; fi
+  SESS_NEW="${BASH_REMATCH[0]}"
+  printf 'container %s: Claude %s is installed\n' "$c" "$SESS_NEW"
+}
+
+sess_judge() {
+  local i="$1" who
+  J_IS=fixed; J_WHY=""
+  if [ "$S_MANY" -gt 1 ]; then J_WHY="${S_MANY} copies of it run"; return 0; fi
+  if [ "$S_WIN" != yes ]; then J_WHY="it was opened outside its tmux window ${ST[$i]}; restart it where it was opened"; return 0; fi
+  if [ "$S_PANES" != 1 ]; then J_WHY="its place in tmux (${ST[$i]}) holds ${S_PANES} panes or windows and must hold only Claude; close the others first"; return 0; fi
+  if [ "$S_ENTRY" != - ] && [ "$S_ENTRY" != cli ]; then J_WHY="it was opened by ${S_ENTRY}, not in tmux; restart it there"; return 0; fi
+  if [ "$S_TIED" != 1 ]; then J_WHY="nothing shows that its tmux window ${ST[$i]} is what runs it; $(sess_first "$i")close it there, then: estate sessions start ${SN[$i]}"; return 0; fi
+  case "$S_KEEP" in off|0) ;; *) J_WHY="tmux keeps its window open after Claude ends (remain-on-exit is ${S_KEEP:-not readable}), so it could not be opened again; turn that off first"; return 0 ;; esac
+  if [ "$S_SID" = - ]; then J_WHY="it does not say which conversation it holds, so the same one could not be opened again"; return 0; fi
+  sess_holder "$i" "$S_SID"
+  if [ -n "$H_NAME" ]; then J_WHY="it holds the conversation of ${H_NAME}"; return 0; fi
+  if [ "$S_DIR" = no ]; then J_WHY="its folder ${SD[$i]} is gone, so it could not be opened again"; return 0; fi
+  case "$S_HOME" in
+    *",${S_OWN},"*) ;;
+    -) J_WHY="its conversation file was not found, so it could not be opened again"; return 0 ;;
+    *) J_WHY="its conversation is kept for another folder than ${SD[$i]}, so it could not be opened again there"; return 0 ;;
+  esac
+  J_IS=busy
+  case "$S_STATUS" in idle|-) ;; *) J_WHY="Claude says: ${S_STATUS}"; return 0 ;; esac
+  if [ "$S_QUIET" = recent ]; then J_WHY="its conversation was written less than ${SESS_QUIET_MIN} minutes ago"; return 0; fi
+  J_IS=unsure
+  if [ "$S_STATUS" != idle ]; then sess_why "this Claude does not say whether it works"; fi
+  if [ "$S_QUIET" != quiet ]; then sess_why "it cannot be read when its conversation was last written"; fi
+  if [ "$S_KIND" != interactive ] || [ "$S_ENTRY" != cli ]; then sess_why "it does not say how it was opened"; fi
+  if [ "$S_KIDS" != 0 ]; then sess_why "${S_KIDS} program(s) run under it"; fi
+  case "$S_TIMER" in
+    0) ;;
+    1) sess_why "a timer was set in its conversation and may still be due" ;;
+    2) sess_why "it held another conversation before, where a timer may have been set" ;;
+    *) sess_why "its timers could not be read" ;;
+  esac
+  who="$(tmux list-clients -t "=${ST[$i]%%:*}" -F x 2>/dev/null </dev/null)" || who=x
+  if [ -n "$who" ]; then sess_why "somebody has its tmux session open"; fi
+  if [ -z "$J_WHY" ]; then J_IS=idle; fi
+}
+sess_first() {
+  local want="${SM[$1]:-${SV[$1]}}"
+  if [ "$S_SID" = - ] || [ "$want" = "$S_SID" ] || [ "$want" = last ]; then return 0; fi
+  if [ "$S_SID" = "${SV[$1]}" ]; then printf 'FIRST delete %s (start would open the conversation noted there, %s, and it holds the declared one); then ' "$SESS_SEEN" "$want"
+  else printf 'FIRST declare the conversation it holds, %s, in %s (start would open %s); then ' "$S_SID" "${CFG_DIR}/sessions" "$want"
+  fi
+}
+sess_why() { J_WHY="${J_WHY}${J_WHY:+; }$1"; }
+
+sess_restart() {
+  local i="$1" sid="$S_SID" n=0 rc=0
+  docker exec -u "${SU[$i]}" "${SC[$i]}" sh -c "$SESS_STOP" estate-stop "$S_PID" "$S_START" "$sid" "$S_STATUS" >/dev/null 2>&1 </dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    3) printf '%s: left alone (it changed in the last moment)\n' "${SN[$i]}"; return 0 ;;
+    *) printf '%s: it was asked to end and did not; nothing was opened\n' "${SN[$i]}"; return 1 ;;
+  esac
+  sess_window "$i"
+  while [ "$S_WIN" = yes ] && [ "$n" -lt 10 ]; do n=$(( n + 1 )); sleep 1; sess_window "$i"; done
+  if [ "$S_WIN" = yes ]; then
+    printf '%s: STOPPED, and its tmux window stays open, so nothing was opened. Close it (tmux attach -t %s), then: estate sessions start %s\n' "${SN[$i]}" "${ST[$i]}" "${SN[$i]}"; return 1
+  fi
+  if sess_open "$i" "$sid" && sess_wait "$i"; then return 0; fi
+  printf '%s: STOPPED and not back. Try: estate sessions start %s\n' "${SN[$i]}" "${SN[$i]}"
+  return 1
+}
+
+sess_renew() {
+  local i="$1" was why
+  sess_look "$i"
+  case "$S_HOW" in
+    none) sess_say "$i"; return 0 ;;
+    unsure) sess_say "$i"; return 1 ;;
+  esac
+  if [ "$S_VER" = "$SESS_NEW" ]; then printf '%s: already runs Claude %s\n' "${SN[$i]}" "$SESS_NEW"; return 0; fi
+  sess_judge "$i"
+  if [ "$J_IS" = unsure ]; then
+    if [ ! -t 0 ]; then printf '%s: cannot tell whether it is idle (%s); there is no terminal to ask on, so it was left alone\n' "${SN[$i]}" "$J_WHY"; return 0; fi
+    was="${S_PID} ${S_START} ${S_SID}"; why="$J_WHY"
+    if ! confirm_yes "${SN[$i]}: cannot tell whether it is idle (${J_WHY}). Restart it now, on Claude ${SESS_NEW}?"; then
+      printf '%s: left alone\n' "${SN[$i]}"; return 0
+    fi
+    sess_look "$i"
+    if [ "$S_HOW" != run ] || [ "${S_PID} ${S_START} ${S_SID}" != "$was" ]; then
+      printf '%s: left alone (while you were asked, it became another program or took another conversation)\n' "${SN[$i]}"; return 0
+    fi
+    sess_judge "$i"
+    if [ "$J_IS" = unsure ] && [ "$J_WHY" != "$why" ]; then
+      printf '%s: left alone (while you were asked, the reasons changed: %s)\n' "${SN[$i]}" "$J_WHY"; return 0
+    fi
+  fi
+  case "$J_IS" in
+    busy) printf '%s: BUSY, left alone (%s)\n' "${SN[$i]}" "$J_WHY"; return 0 ;;
+    fixed) printf '%s: left alone (%s)\n' "${SN[$i]}" "$J_WHY"; return 0 ;;
+  esac
+  sess_restart "$i"
+}
+
+sess_update() {
+  local i j key seen=" " bad=0
+  for i in $SESS_SEL; do
+    key="${SC[$i]}/${SU[$i]}"
+    case "$seen" in *" ${key} "*) continue ;; esac
+    seen="${seen}${key} "
+    sess_install "$i" || { bad=1; continue; }
+    for j in $SESS_SEL; do
+      [ "${SC[$j]}/${SU[$j]}" = "$key" ] || continue
+      sess_renew "$j" || bad=1
+    done
+  done
+  printf 'what really runs now:\n'
+  for i in $SESS_SEL; do sess_look "$i"; sess_say "$i"; done
+  [ "$bad" = 0 ]
+}
+
+cmd_sessions() {
+  local verb="${1:-}" i bad=0
+  case "$verb" in status|start|update) ;; *) die "usage: estate sessions status | start [name] | update [name]" ;; esac
+  [ "$#" -le 2 ] || die "estate sessions ${verb} takes at most one session name"
+  have docker || die "docker is not installed here: run this on the machine that runs the containers, not inside one"
+  have tmux || die "tmux is not installed (the sessions run in it)"
+  sess_load
+  if [ -n "$SESS_OWNER" ] && [ "$(id -un)" != "$SESS_OWNER" ]; then
+    die "the sessions of this machine belong to the account ${SESS_OWNER}; run it as that account: sudo -H -u ${SESS_OWNER} estate sessions $*"
+  fi
+  docker ps -q >/dev/null 2>&1 </dev/null || die "docker does not answer this account (is it running, and are you in its group?); nothing was done"
+  sess_pick "${2:-}"
+  printf 'declared in %s\n' "$SESS_FILE"
+  case "$verb" in
+    status) for i in $SESS_SEL; do sess_look "$i"; sess_say "$i"; [ "$S_HOW" != unsure ] || bad=1; done ;;
+    start) for i in $SESS_SEL; do sess_start "$i" || bad=1; done ;;
+    update) sess_update || bad=1 ;;
+  esac
+  [ "$bad" = 0 ] || exit 1
+}
+
 [ "$#" -ge 1 ] || usage
 case "$1" in
   init) shift; cmd_init "$@" ;;
   version|--version) cmd_version ;;
+  sessions) shift; cmd_sessions "$@" ;;
   -h|--help|help) usage ;;
   *)
     name="$1"; verb="${2:-}"

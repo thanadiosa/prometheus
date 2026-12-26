@@ -17,6 +17,7 @@ pipeline.exit          no   normal    -      # a pass ended rc=0 without reachin
 host.prep.done         yes  low       -      # the PVE host is prepped; baking templates next
 host.bake.done         yes  low       -      # the golden templates are ready; router next (ONE
 fleet.upgrade.report   yes  normal    -
+fleet.snapshot.kept    yes  normal    -
 fleet.reboot.report    yes  normal    -
 fleet.reboot.unreadable yes normal    -
 router.update.rolledback yes high    -
@@ -128,4 +129,7 @@ tests.weekly.red       no   high      -
 backup.repo.damaged    no   normal    -
 backup.copy.partial    no   normal    -
 secret.guard.leak      yes  high      -
+take.quiet             yes high      -      # a one-box hand-over's quiet part begins (the machines go off), or stopped before the wipe (#1807)
+take.failed            yes  high      -      # a one-box take stopped at a step (#2112): needs a hand
+take.done              yes  normal    -      # a one-box take finished all its steps (#2112)
 *                      no   normal    -

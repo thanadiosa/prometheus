@@ -72,7 +72,7 @@ hook_err_notices_to_log() {
 [[ $HOOK_VERBOSE == 1 ]] || hook_err_notices_to_log
 
 HOOK_WORK=""
-hook_work_clean() { [[ -n $HOOK_WORK ]] && rm -rf -- "$HOOK_WORK"; trap - EXIT; return 0; }
+hook_work_clean() { [[ -n $HOOK_WORK ]] && rm -rf -- "$HOOK_WORK"; HOOK_WORK=""; trap - EXIT; return 0; }
 hook_work_parent() {
   local p=/run
   if [[ -d $p && ! -L $p && -w $p && "$(stat -c %u -- "$p" 2>/dev/null)" == 0 ]]; then printf '%s' "$p"; else printf '%s' /tmp; fi
@@ -170,14 +170,16 @@ hook_ensure_delv() {
   command -v delv >/dev/null 2>&1 && return 0
   [[ $HOOK_DELV_INSTALL_OK == 1 && $HOOK_DELV_TRIED == 0 ]] || return 1
   HOOK_DELV_TRIED=1
+  local conv="${PROVISIONER_CONVERSION_DIR:-/var/lib/provisioner/debian-to-pve}"
+  [[ -e "${conv}/phase" && ! -e "${conv}/done" ]] && return 1
   [[ ${PROVISIONER_HOOK_NO_DNS_TOOL_INSTALL:-} == 1 ]] && return 1
   [[ $(id -u) == 0 && -d /etc/pve ]] && command -v apt-get >/dev/null 2>&1 || return 1
   local out l; out="$(umask 077; mktemp 2>/dev/null)" || return 1
   log "installing the signed-lookup tool (bind9-dnsutils) so the helper's published identity can be read without typing it"
   HOOK_DELV_INSTALLED=1
-  DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >"$out" 2>&1 \
-    || { DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o DPkg::Lock::Timeout=60 update -qq >>"$out" 2>&1
-         DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >>"$out" 2>&1; } || true
+  DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >"$out" 2>&1 </dev/null \
+    || { DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o DPkg::Lock::Timeout=60 update -qq >>"$out" 2>&1 </dev/null
+         DEBIAN_FRONTEND=noninteractive timeout 900 apt-get -o DPkg::Lock::Timeout=60 install -y -qq bind9-dnsutils >>"$out" 2>&1 </dev/null; } || true
   while IFS= read -r l; do _hook_log_file "[apt] $l" || true; done <"$out"
   rm -f "$out"
   command -v delv >/dev/null 2>&1 || { HOOK_DELV_INSTALLED=0; return 1; }
@@ -305,7 +307,7 @@ hook_published_fp() {
   [[ $helper_server == helper.?* ]] || return 0
   name="_${helper_server}"
   if ! hook_ensure_delv; then
-    log "the signed-lookup tool (delv, from the bind9 dnsutils package) is not installed on this machine, so the fingerprint published in DNS cannot be checked and is not used; the fingerprint must be typed (the normal path on a fresh box)."
+    log "the signed-lookup tool (delv, from the bind9 dnsutils package) is not installed on this machine, so the fingerprint published in DNS cannot be checked and is not used; the fingerprint must be typed."
     return 0
   fi
   txt="$(hook_dns_txt_signed "$name")"
@@ -349,6 +351,11 @@ hook_pin_helper_key() {
   mkdir -p ~/.ssh
   ssh-keygen -F "$spec" -f "$kh" >/dev/null 2>&1 && have_pin=1
   if [[ -z $want && $have_pin == 0 ]]; then
+    if [[ $helper_server == helper.?* ]] && ! command -v delv >/dev/null 2>&1; then
+      HOOK_DELV_INSTALL_OK=1
+      if hook_ensure_delv; then HOOK_RECORD_FOR=""; fi
+      HOOK_DELV_INSTALL_OK=0
+    fi
     want="$(hook_published_fp)"
     [[ -z $want ]] || log "using the host-key fingerprint published with this estate's records; it is still checked against the key the helper shows."
   fi
@@ -368,7 +375,7 @@ hook_pin_helper_key() {
 Set PROVISIONER_HELPER_FINGERPRINT=SHA256:... (the value published for this estate) and run again.
 Nothing has been changed on this host$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " except that the package bind9-dnsutils was installed to read the estate record")."
   fi
-  [[ $want =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "the helper host-key fingerprint is not in the form SHA256:<43 characters> - fix it and run again. Nothing has been changed."
+  [[ $want =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || die "the helper host-key fingerprint is not in the form SHA256:<43 characters> - fix it and run again. Nothing has been changed$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " except that the package bind9-dnsutils was installed to read the estate record")."
   if (( have_pin )); then
     local saved; saved="$(ssh-keygen -F "$spec" -f "$kh" 2>/dev/null | grep -v '^#' | ssh-keygen -lf /dev/stdin 2>/dev/null | awk '{print $2}')"
     [[ $'\n'"$saved"$'\n' == *$'\n'"$want"$'\n'* ]] \
@@ -657,7 +664,7 @@ foreign_estate_sentence() {
 if wrong_estate_dir="$(foreign_estate_dir "$estate" "$_RD")"; then
   die "$(foreign_estate_sentence "$estate" "$wrong_estate_dir")
 The directory is '${_RD}', chosen from ${RD_SRC}.
-Nothing has been fetched and nothing has been changed on this box: both facts above are known before the first byte leaves the helper.
+Nothing has been fetched and nothing has been changed on this box: both facts above are known before the first byte leaves the helper.$([[ ${HOOK_DELV_INSTALLED:-0} == 1 ]] && echo " (Only the package bind9-dnsutils was installed, earlier, to read the estate record.)")
 If this box is really meant to build ${wrong_estate_dir}, the estate name is the PVE hostname (SPEC §14.6) — install it under that name, or re-run with PROVISIONER_ESTATE=${wrong_estate_dir} for a standalone run."
 fi
 
@@ -1453,7 +1460,7 @@ _log_prerepo_fingerprints() {
 }
 _log_prerepo_fingerprints
 
-HOOK_LIB_SHA256="d632ea188f0bdfbb13edd54dca69db78d4c668b785950e3e14dcb651253b8c24"
+HOOK_LIB_SHA256="8a92050f5055c3a6bea0a17a11a6e207a4415f2c1d1445d7fc254e8c6b7a8e36"
 PUBLIC_MIRROR_RAW_BASE="https://raw.githubusercontent.com/thanadiosa/prometheus/main"
 HOOK_LIB_URL="${PROVISIONER_HOOK_LIB_URL:-${PUBLIC_MIRROR_RAW_BASE}/helper-lib.sh}"
 hook_fetch_pinned_lib() {
@@ -1896,6 +1903,7 @@ export PROVISIONER_BUILD_COMMIT
 PROVISIONER_BUILD_TAG_KIND=gate; [[ $_build_kind == candidate ]] && PROVISIONER_BUILD_TAG_KIND=candidate
 export PROVISIONER_BUILD_TAG_KIND
 unset _build_kind
+[[ ! -r "${REPO_DIR}/bootstrap/prerelease-gate.sh" ]] || _pr_why="$(bash "${REPO_DIR}/bootstrap/prerelease-gate.sh" "$REPO_DIR" "$PROVISIONER_VERSION" "${estate:-}" typed)" || die "${_pr_why}"
 
 if [[ -n $PROVISIONER_VERSION && -r $NEEDLE_MAIN ]] \
    && command -v grep >/dev/null 2>&1 \
@@ -2117,7 +2125,7 @@ hook_check_estates_commit() {
   (( hit == 1 )) || die "the version being built (${PROVISIONER_VERSION:-the newest}) predates holding the estate settings at one exact commit: its start-up scripts never read PROVISIONER_ESTATES_COMMIT, and it would take the NEWEST settings without saying so, ${tail_}. Build it without the setting (and put the older settings back by a commit, see the handbook's \"going back\"), or pick a version that has it."
   [[ $e =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "the estate name '${e}' is not a plain name, so its settings cannot be checked, ${tail_}"
   [[ -d ${REPO_DIR}/estates/${e} ]] && intree=1
-  if ! tmp="$(umask 077; mktemp -d "${HOOK_WORK:-/tmp}/estates-hold.XXXXXX" 2>/dev/null)" || [[ -z $tmp ]]; then
+  if ! tmp="$(umask 077; mktemp -d "${HOOK_WORK:-$HOOK_WORK_PARENT}/.prov-estates-hold.XXXXXX" 2>/dev/null)" || [[ -z $tmp ]]; then
     die "no private folder could be made to check the estate settings commit ${want:0:12}, ${tail_}"
   fi
   chmod 0700 "$tmp" 2>/dev/null || true
